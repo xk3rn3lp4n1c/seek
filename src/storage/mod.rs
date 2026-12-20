@@ -259,6 +259,13 @@ pub fn path_to_rel_bytes(rel: &Path) -> Vec<u8> {
 
 /// True when `rel` (raw `/`-separated bytes) has no absolute prefix, no `..`
 /// and no empty component.
+///
+/// The parsed path is also checked on every platform: every component must be
+/// `Component::Normal`. On non-Unix platforms the stored separators and drive
+/// prefixes of the host platform (`\`, `:`) are rejected outright, because
+/// [`rel_bytes_to_path`] treats them as path syntax there and `a\..\x` or
+/// `C:/x` would otherwise escape the enrolled root. On Unix, `\` and `:` are
+/// ordinary filename bytes and remain valid.
 pub fn validate_rel_path(rel: &[u8]) -> std::result::Result<(), &'static str> {
     if rel.is_empty() {
         return Err("empty path");
@@ -275,6 +282,21 @@ pub fn validate_rel_path(rel: &[u8]) -> std::result::Result<(), &'static str> {
         }
         if component == b"." {
             return Err("dot component");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if rel.contains(&b'\\') {
+            return Err("backslash path separator");
+        }
+        if rel.contains(&b':') {
+            return Err("colon is not allowed in a stored path");
+        }
+    }
+    let parsed = rel_bytes_to_path(rel);
+    for component in parsed.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err("non-normal path component");
         }
     }
     Ok(())
@@ -321,6 +343,50 @@ mod tests {
         assert!(validate_rel_path(b"a/../b").is_err());
         assert!(validate_rel_path(b"a//b").is_err());
         assert!(validate_rel_path(b"a/./b").is_err());
+    }
+
+    #[test]
+    fn validate_rel_path_rejects_platform_escapes() {
+        // Traversal and absolute forms are rejected on every platform.
+        for bad in [
+            b"/etc/passwd".as_slice(),
+            b"a/../../x".as_slice(),
+            b"a/..".as_slice(),
+            b"..".as_slice(),
+            b".",
+            b"a//b",
+        ] {
+            assert!(
+                validate_rel_path(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        // On Unix a backslash or colon is a legitimate filename byte, so those
+        // byte sequences are valid relative paths there. On non-Unix platforms
+        // they are path syntax (`a\..\..\x`, `C:/x`, UNC prefixes) and must be
+        // rejected.
+        #[cfg(unix)]
+        {
+            assert!(validate_rel_path(b"a\\b").is_ok());
+            assert!(validate_rel_path(b"dir:name/file.txt").is_ok());
+            assert!(validate_rel_path(&[b'a', 0, b'b']).is_ok());
+        }
+        #[cfg(not(unix))]
+        {
+            for bad in [
+                b"C:/x".as_slice(),
+                b"C:".as_slice(),
+                b"a\\..\\..\\x".as_slice(),
+                b"\\\\server\\share".as_slice(),
+                b"dir:name/file.txt".as_slice(),
+                b"a\\b".as_slice(),
+            ] {
+                assert!(
+                    validate_rel_path(bad).is_err(),
+                    "{bad:?} should be rejected on this platform"
+                );
+            }
+        }
     }
 
     #[test]

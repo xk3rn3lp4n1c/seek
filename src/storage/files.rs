@@ -444,20 +444,80 @@ impl FilesTable {
         &self.blob[start..end]
     }
 
+    fn corrupt_id(kind: &str, id: u32, count: u32) -> SeekError {
+        SeekError::IndexCorrupt(format!(
+            "files.bin: {kind} id {id} is out of range (count {count})"
+        ))
+    }
+
+    /// Checked variant of [`FilesTable::doc_path`]: a corrupt id yields
+    /// [`SeekError::IndexCorrupt`] instead of panicking.
+    pub fn try_doc_path(&self, doc: u32) -> Result<&[u8]> {
+        if doc >= self.doc_count {
+            return Err(Self::corrupt_id("doc", doc, self.doc_count));
+        }
+        Ok(self.path_at(doc))
+    }
+
+    /// Checked variant of [`FilesTable::dir_path`].
+    pub fn try_dir_path(&self, dir: u32) -> Result<&[u8]> {
+        if dir >= self.dir_count {
+            return Err(Self::corrupt_id("dir", dir, self.dir_count));
+        }
+        Ok(self.path_at(self.doc_count + dir))
+    }
+
+    /// Checked variant of [`FilesTable::meta`].
+    pub fn try_meta(&self, doc: u32) -> Result<DocMeta> {
+        if doc >= self.doc_count {
+            return Err(Self::corrupt_id("doc", doc, self.doc_count));
+        }
+        Ok(self.metas[doc as usize])
+    }
+
+    /// Checked variant of [`FilesTable::doc`].
+    pub fn try_doc(&self, doc: u32) -> Result<DocRef<'_>> {
+        let meta = self.try_meta(doc)?;
+        Ok(DocRef {
+            path: self.try_doc_path(doc)?,
+            size: meta.size,
+            mtime_ns: meta.mtime_ns,
+            flags: meta.flags,
+        })
+    }
+
     /// Stored relative path bytes of document `doc`.
+    ///
+    /// Never panics: an out-of-range id (corrupt posting list) yields an empty
+    /// slice in release builds and trips a debug assertion in tests. Callers
+    /// handling untrusted ids should use [`FilesTable::try_doc_path`].
     pub fn doc_path(&self, doc: u32) -> &[u8] {
-        assert!(doc < self.doc_count, "doc id {doc} out of range");
+        if doc >= self.doc_count {
+            debug_assert!(false, "doc id {doc} out of range");
+            return &[];
+        }
         self.path_at(doc)
     }
 
-    /// Stored relative path bytes of directory `dir`.
+    /// Stored relative path bytes of directory `dir` (empty for bad ids).
     pub fn dir_path(&self, dir: u32) -> &[u8] {
-        assert!(dir < self.dir_count, "dir id {dir} out of range");
+        if dir >= self.dir_count {
+            debug_assert!(false, "dir id {dir} out of range");
+            return &[];
+        }
         self.path_at(self.doc_count + dir)
     }
 
-    /// Metadata of document `doc`.
+    /// Metadata of document `doc` (zeroed for bad ids).
     pub fn meta(&self, doc: u32) -> DocMeta {
+        if doc >= self.doc_count {
+            debug_assert!(false, "doc id {doc} out of range");
+            return DocMeta {
+                size: 0,
+                mtime_ns: 0,
+                flags: 0,
+            };
+        }
         self.metas[doc as usize]
     }
 

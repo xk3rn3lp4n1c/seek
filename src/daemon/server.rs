@@ -38,7 +38,8 @@ mod imp {
     use crate::storage::{RootId, now_unix_ms, write_atomic};
     use crate::watcher::debounce::{ChangeKind, Debouncer};
     use crate::watcher::{
-        WatchMessage, WatcherCommand, WatcherHandle, debounce_change, spawn_watcher,
+        WATCH_CHANNEL_CAPACITY, WatchMessage, WatcherCommand, WatcherHandle, debounce_change,
+        spawn_watcher,
     };
 
     /// Default idle timeout (30 minutes) when `SEEK_DAEMON_IDLE_SECS` is unset.
@@ -872,16 +873,18 @@ mod imp {
             let mut filter = PathFilter::new(root_abs, &cfg).map_err(|err| err.to_string())?;
             let files = &generation.files;
             for &id in &diff.removed {
-                memory.remove_exact(files.doc_path(id));
+                memory.remove_exact(files.try_doc_path(id).map_err(|err| err.to_string())?);
             }
             for &id in &diff.changed {
-                memory.upsert_rel_bytes(root_abs, files.doc_path(id), &mut filter);
+                let rel = files.try_doc_path(id).map_err(|err| err.to_string())?;
+                memory.upsert_rel_bytes(root_abs, rel, &mut filter);
             }
             for entry in &diff.added {
                 memory.upsert_rel_bytes(root_abs, &entry.rel_path, &mut filter);
             }
             for &id in &diff.removed_dirs {
-                memory.remove_dir(files.dir_path(id));
+                let rel = files.try_dir_path(id).map_err(|err| err.to_string())?;
+                memory.remove_dir(rel);
             }
             for entry in &diff.added_dirs {
                 memory.insert_dir(&entry.rel_path);
@@ -1136,7 +1139,6 @@ mod imp {
                 }
             }
         }
-        #[allow(clippy::incompatible_msrv)]
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => Err(SeekError::Other(
@@ -1344,7 +1346,7 @@ mod imp {
             return Err(err);
         }
         let shared = Arc::new(Shared::new(pid, socket_path.clone(), started, idle_timeout));
-        let (watch_tx, watch_rx) = crossbeam_channel::unbounded();
+        let (watch_tx, watch_rx) = bounded(WATCH_CHANNEL_CAPACITY);
         let mut watcher: WatcherHandle = spawn_watcher(watch_tx);
         let watcher_cmd_tx = watcher.sender();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();

@@ -19,7 +19,7 @@ use crossbeam_channel::bounded;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use rayon::prelude::*;
 
-use crate::config::{AppPaths, create_private_dir_all};
+use crate::config::{AppPaths, MAX_THREADS, create_private_dir_all};
 use crate::error::{Result, SeekError};
 use crate::policy::IndexPolicy;
 use crate::scanner::{self, SkipReason, SkipReasonOrIo, mtime_ns};
@@ -212,7 +212,7 @@ fn extract_one(doc: u32, root_abs: &Path, file: &RawFile, max_file_size: u64) ->
 /// removed and the previously published generation is left untouched.
 pub fn build_index(opts: &IndexBuildOptions<'_>) -> Result<BuildReport> {
     let started = Instant::now();
-    let threads = opts.threads.max(1);
+    let threads = opts.threads.clamp(1, MAX_THREADS);
     let progress = opts.progress;
     let report_progress = |phase: &'static str, visited: u64, total: u64| {
         if let Some(callback) = progress {
@@ -317,7 +317,7 @@ pub fn build_index(opts: &IndexBuildOptions<'_>) -> Result<BuildReport> {
                 let _ = ready.bytes;
                 next_expected += 1;
                 processed += 1;
-                if processed % 128 == 0 {
+                if processed.is_multiple_of(128) {
                     report_progress("read", processed as u64, total_docs as u64);
                 }
             }

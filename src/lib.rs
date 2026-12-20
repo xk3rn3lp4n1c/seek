@@ -32,7 +32,7 @@ pub fn run(cli: Cli) -> i32 {
     match run_inner(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", output::escape_text(&err.to_string()));
             err.exit_code()
         }
     }
@@ -51,7 +51,7 @@ fn run_inner(cli: Cli) -> Result<i32> {
     if search.interactive {
         return tui::run(&paths, opts);
     }
-    let engine = Engine::new(&paths, opts.effective_threads());
+    let engine = Engine::try_new(&paths, opts.effective_threads())?;
     let mut writer = Writer::stdio(&opts);
     let summary = engine.search(&opts, &mut writer)?;
     writer.finish(&summary)?;

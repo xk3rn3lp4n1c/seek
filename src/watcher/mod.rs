@@ -20,6 +20,28 @@ use crate::storage::RootId;
 
 pub use debounce::{ChangeKind, Debouncer};
 
+/// Capacity of the bounded watcher → indexer channel. When it is saturated the
+/// watcher escalates the dropped change to a whole-root rescan instead of
+/// blocking or growing the queue.
+pub const WATCH_CHANNEL_CAPACITY: usize = 4096;
+
+/// Try to enqueue `msg` without blocking. On overflow, a dropped change is
+/// replaced by a root rescan so the indexer still reconciles that root.
+fn forward_watch_message(tx: &Sender<WatchMessage>, msg: WatchMessage) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(crossbeam_channel::TrySendError::Full(msg)) => {
+            if let WatchMessage::Change(raw) = msg {
+                let _ = tx.try_send(WatchMessage::Change(RawChange {
+                    root_id: raw.root_id,
+                    kind: RawKind::RescanRoot,
+                }));
+            }
+        }
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
+    }
+}
+
 /// One raw change for an enrolled root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawChange {
@@ -204,10 +226,13 @@ fn watcher_thread(
                 }
                 for (root_id, root) in &roots_snapshot {
                     for kind in map_event(root, &event) {
-                        let _ = handler_tx.send(WatchMessage::Change(RawChange {
-                            root_id: *root_id,
-                            kind,
-                        }));
+                        forward_watch_message(
+                            &handler_tx,
+                            WatchMessage::Change(RawChange {
+                                root_id: *root_id,
+                                kind,
+                            }),
+                        );
                     }
                 }
             }
@@ -223,10 +248,13 @@ fn watcher_thread(
                             .map(|(root_id, _)| *root_id)
                     })
                     .next();
-                let _ = handler_tx.send(WatchMessage::Error {
-                    root_id: attributed,
-                    message: err.to_string(),
-                });
+                forward_watch_message(
+                    &handler_tx,
+                    WatchMessage::Error {
+                        root_id: attributed,
+                        message: err.to_string(),
+                    },
+                );
             }
         }
     };

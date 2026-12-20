@@ -27,11 +27,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 
-use self::fuzzy::{FuzzyCandidate, FuzzyQuery, fuzzy_rank};
+use self::fuzzy::{FuzzyCandidate, FuzzyQuery, fuzzy_rank_with_pool};
 use self::literal::LiteralMatcher;
 use self::regex::RegexMatcher;
 use crate::cli::{ColorArg, ModeArg, SearchArgs};
-use crate::config::{AppPaths, FUZZY_DEFAULT_LIMIT, MAX_AUTO_THREADS};
+use crate::config::{AppPaths, FUZZY_DEFAULT_LIMIT, MAX_AUTO_THREADS, MAX_THREADS};
 use crate::daemon;
 use crate::error::{Result, SeekError};
 use crate::indexer::Scope;
@@ -285,10 +285,11 @@ impl SearchOptions {
         Ok(())
     }
 
-    /// Effective worker count: `--threads N` or the auto default clamped to 1..=32.
+    /// Effective worker count: `--threads N` clamped to 1..=256, or the auto
+    /// default clamped to 1..=32.
     pub fn effective_threads(&self) -> usize {
         if self.threads > 0 {
-            self.threads
+            self.threads.clamp(1, MAX_THREADS)
         } else {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1103,18 +1104,32 @@ impl RootExec {
 pub struct Engine<'a> {
     paths: &'a AppPaths,
     /// Built once per engine for parallel indexed verification and fuzzy
-    /// scoring.
-    pool: rayon::ThreadPool,
+    /// scoring. `None` means pool creation failed and work runs sequentially.
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(paths: &'a AppPaths, threads: usize) -> Self {
+    /// Build an engine, reporting a thread-pool creation failure as an error.
+    pub fn try_new(paths: &'a AppPaths, threads: usize) -> Result<Self> {
+        let threads = threads.clamp(1, MAX_THREADS);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.max(1))
+            .num_threads(threads)
             .thread_name(|index| format!("seek-worker-{index}"))
             .build()
-            .expect("failed to build rayon thread pool");
-        Self { paths, pool }
+            .map_err(|err| SeekError::Other(format!("cannot create worker thread pool: {err}")))?;
+        Ok(Self {
+            paths,
+            pool: Some(pool),
+        })
+    }
+
+    /// Infallible constructor for callers that cannot propagate errors (TUI
+    /// worker): if the pool cannot be created, searches run on one thread.
+    pub fn new(paths: &'a AppPaths, threads: usize) -> Self {
+        match Self::try_new(paths, threads) {
+            Ok(engine) => engine,
+            Err(_) => Self { paths, pool: None },
+        }
     }
 
     /// Execute a search, streaming events to `sink`.
@@ -1242,7 +1257,7 @@ impl<'a> Engine<'a> {
                         .expect("index strategy carries a loaded generation");
                     match opts.target {
                         Target::Content => execute_indexed_content(
-                            &self.pool,
+                            self.pool.as_ref(),
                             opts,
                             &root,
                             &scope,
@@ -1471,7 +1486,8 @@ impl<'a> Engine<'a> {
         let mut total_matches = 0usize;
         if !stop && !limit_state.is_cancelled() {
             let rank_started = Instant::now();
-            let (hits, total) = fuzzy_rank(&self.pool, fuzzy_query, candidates, opts.limit);
+            let (hits, total) =
+                fuzzy_rank_with_pool(self.pool.as_ref(), fuzzy_query, candidates, opts.limit);
             stats.elapsed_verify += rank_started.elapsed();
             total_matches = total;
             selected = hits.len();
@@ -1638,6 +1654,43 @@ fn live_dir_exists(path: &Path, follow_links: bool) -> bool {
     }
 }
 
+/// True when every ancestor directory of `rel` (all components before the
+/// final one) under `root` is a real directory and not a symbolic link.
+///
+/// The final component's own link status is checked separately by callers
+/// (e.g. [`live_file_metadata`]). Used when `--follow` is off so candidates
+/// from a `--follow`-built index cannot reach files through a symlinked
+/// ancestor directory. A missing or non-directory ancestor is also rejected.
+fn ancestors_are_real_dirs(root: &Path, rel: &[u8]) -> bool {
+    let components: Vec<&[u8]> = rel.split(|&b| b == b'/').collect();
+    if components.len() <= 1 {
+        return true;
+    }
+    let mut current = root.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        if component.is_empty() || *component == b"." || *component == b".." {
+            return false;
+        }
+        current.push(rel_bytes_to_path(component));
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// True when `rel` neither traverses a symlinked ancestor nor is itself a
+/// symlink. Used to filter fuzzy table candidates when the index was built
+/// with `--follow` but the query does not follow links.
+fn entry_not_symlinked(root: &Path, rel: &[u8]) -> bool {
+    if !ancestors_are_real_dirs(root, rel) {
+        return false;
+    }
+    let abs = root.join(rel_bytes_to_path(rel));
+    !matches!(fs::symlink_metadata(&abs), Ok(meta) if meta.file_type().is_symlink())
+}
+
 /// Build the display path / absolute path for an enrolled-root-relative path.
 fn indexed_display(
     root: &SearchRoot,
@@ -1738,6 +1791,9 @@ fn process_content_target(
     count_verified: bool,
     atomics: &FileAtomics,
 ) -> Option<Vec<SearchEvent>> {
+    if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
+        return None;
+    }
     let abs = enrolled_root.join(rel_bytes_to_path(rel));
     let display_path = indexed_display(root, scope, enrolled_root, rel);
     let link_meta = match fs::symlink_metadata(&abs) {
@@ -1836,7 +1892,7 @@ fn process_content_target(
 /// sink and the `--limit` budget).
 #[allow(clippy::too_many_arguments)]
 fn run_file_targets(
-    pool: &rayon::ThreadPool,
+    pool: Option<&rayon::ThreadPool>,
     targets: &[Vec<u8>],
     root: &SearchRoot,
     scope: &Scope,
@@ -1852,7 +1908,7 @@ fn run_file_targets(
     if targets.is_empty() {
         return (0, false);
     }
-    let threads = pool.current_num_threads().max(1);
+    let threads = pool.map_or(1, |pool| pool.current_num_threads()).max(1);
     let (tx, rx) = bounded::<Vec<SearchEvent>>((threads * 2).max(2));
     let atomics = FileAtomics::default();
     let mut results = 0u64;
@@ -1863,29 +1919,39 @@ fn run_file_targets(
         let atomics_ref = &atomics;
         let sender = tx;
         let handle = thread_scope.spawn(move || {
-            pool.install(|| {
-                targets.par_iter().for_each_with(sender, |tx, rel| {
-                    if limit.reached() || limit.is_cancelled() {
-                        return;
+            let visit = |rel: &Vec<u8>, sender: &crossbeam_channel::Sender<Vec<SearchEvent>>| {
+                if limit.reached() || limit.is_cancelled() {
+                    return;
+                }
+                let events = process_content_target(
+                    rel,
+                    root,
+                    scope,
+                    enrolled_root,
+                    opts,
+                    matcher,
+                    source,
+                    count_verified,
+                    atomics_ref,
+                );
+                if let Some(events) = events
+                    && sender.send(events).is_err()
+                {
+                    limit.stop();
+                }
+            };
+            match pool {
+                Some(pool) => {
+                    pool.install(|| {
+                        targets.par_iter().for_each(|rel| visit(rel, &sender));
+                    });
+                }
+                None => {
+                    for rel in targets {
+                        visit(rel, &sender);
                     }
-                    let events = process_content_target(
-                        rel,
-                        root,
-                        scope,
-                        enrolled_root,
-                        opts,
-                        matcher,
-                        source,
-                        count_verified,
-                        atomics_ref,
-                    );
-                    if let Some(events) = events
-                        && tx.send(events).is_err()
-                    {
-                        limit.stop();
-                    }
-                });
-            });
+                }
+            }
         });
 
         while let Ok(batch) = rx.recv() {
@@ -1980,7 +2046,7 @@ fn reconcile_for_query(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_indexed_content(
-    pool: &rayon::ThreadPool,
+    pool: Option<&rayon::ThreadPool>,
     opts: &SearchOptions,
     root: &SearchRoot,
     scope: &Scope,
@@ -2026,10 +2092,11 @@ fn execute_indexed_content(
 
     let index_started = Instant::now();
     let tris = trigram::query_trigrams(opts.query.as_bytes());
-    let found = match generation
-        .trigrams
-        .candidates(&tris, trigram::MAX_CANDIDATES)
-    {
+    let found = match generation.trigrams.candidates_bounded(
+        &tris,
+        trigram::MAX_CANDIDATES,
+        generation.files.doc_count(),
+    ) {
         Ok(found) => found,
         Err(err @ SeekError::IndexCorrupt(_)) => {
             // Corrupt postings can surface lazily during a query (headers were
@@ -2113,7 +2180,7 @@ fn execute_indexed_content(
     let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
     let mut targets: Vec<Vec<u8>> = Vec::new();
     for doc in doc_ids {
-        let rel = generation.files.doc_path(doc);
+        let rel = generation.files.try_doc_path(doc)?;
         if !scope.contains_path(rel) {
             continue;
         }
@@ -2123,7 +2190,7 @@ fn execute_indexed_content(
         if !ext_allowed(rel, &opts.ext) {
             continue;
         }
-        if !size_allowed(generation.files.meta(doc).size, opts.max_file_size) {
+        if !size_allowed(generation.files.try_meta(doc)?.size, opts.max_file_size) {
             continue;
         }
         if !filter.allows(&rel_bytes_to_path(rel), false) {
@@ -2165,7 +2232,7 @@ fn execute_indexed_content(
         let scan_started = Instant::now();
         let mut live_targets: Vec<Vec<u8>> = Vec::new();
         for id in &diff.changed {
-            let rel = generation.files.doc_path(*id);
+            let rel = generation.files.try_doc_path(*id)?;
             if ext_allowed(rel, &opts.ext) {
                 live_targets.push(rel.to_vec());
             }
@@ -2283,14 +2350,14 @@ fn execute_indexed_names(
                 if stopped || limit.reached() || limit.is_cancelled() {
                     break;
                 }
-                let rel = generation.files.doc_path(doc);
+                let rel = generation.files.try_doc_path(doc)?;
                 if !scope.contains_path(rel) || excluded.contains(&doc) {
                     continue;
                 }
                 if !ext_allowed(rel, &opts.ext) {
                     continue;
                 }
-                let meta = generation.files.meta(doc);
+                let meta = generation.files.try_meta(doc)?;
                 if !size_allowed(meta.size, opts.max_file_size) {
                     continue;
                 }
@@ -2298,6 +2365,9 @@ fn execute_indexed_names(
                     continue;
                 }
                 if !name_matches_rel(name_matcher, rel) {
+                    continue;
+                }
+                if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
                     continue;
                 }
                 // Verify the hit against the live filesystem so the snapshot never
@@ -2331,7 +2401,7 @@ fn execute_indexed_names(
                 if stopped || limit.reached() || limit.is_cancelled() {
                     break;
                 }
-                let rel = generation.files.dir_path(dir);
+                let rel = generation.files.try_dir_path(dir)?;
                 if !scope.contains_dir(rel) || removed_dirs.contains(&dir) {
                     continue;
                 }
@@ -2339,6 +2409,9 @@ fn execute_indexed_names(
                     continue;
                 }
                 if !name_matches_rel(name_matcher, rel) {
+                    continue;
+                }
+                if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
                     continue;
                 }
                 let abs = enrolled_root.join(rel_bytes_to_path(rel));
@@ -2374,7 +2447,7 @@ fn execute_indexed_names(
             Target::FileName => {
                 let mut live_targets: Vec<Vec<u8>> = Vec::new();
                 for id in &diff.changed {
-                    let rel = generation.files.doc_path(*id);
+                    let rel = generation.files.try_doc_path(*id)?;
                     if ext_allowed(rel, &opts.ext) {
                         live_targets.push(rel.to_vec());
                     }
@@ -2391,6 +2464,9 @@ fn execute_indexed_names(
                         break;
                     }
                     if !name_matches_rel(name_matcher, &rel) {
+                        continue;
+                    }
+                    if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, &rel) {
                         continue;
                     }
                     let abs = enrolled_root.join(rel_bytes_to_path(&rel));
@@ -2513,19 +2589,26 @@ fn fuzzy_candidates_from_table(
     let want_files = matches!(opts.target, Target::FuzzyPath | Target::FuzzyFile);
     let want_dirs = matches!(opts.target, Target::FuzzyPath | Target::FuzzyDir);
 
+    // A `--follow`-built index can contain paths through symlinked ancestor
+    // directories (or symlink entries themselves). Without `--follow` the live
+    // walk would skip them, so filter the path table the same way.
+    let filter_symlinks = generation.meta.policy.follow_links && !opts.follow_links;
     if want_files {
         for doc in generation.files.doc_range_for_scope_bytes(scope_bytes) {
-            let rel = generation.files.doc_path(doc);
+            let rel = generation.files.try_doc_path(doc)?;
             if !scope.contains_path(rel) {
                 continue;
             }
             if !ext_allowed(rel, &opts.ext) {
                 continue;
             }
-            if !size_allowed(generation.files.meta(doc).size, opts.max_file_size) {
+            if !size_allowed(generation.files.try_meta(doc)?.size, opts.max_file_size) {
                 continue;
             }
             if !filter.allows(&rel_bytes_to_path(rel), false) {
+                continue;
+            }
+            if filter_symlinks && !entry_not_symlinked(enrolled_root, rel) {
                 continue;
             }
             let display_rel = scope.strip_for_display(rel);
@@ -2542,11 +2625,14 @@ fn fuzzy_candidates_from_table(
     }
     if want_dirs {
         for dir in generation.files.dir_range_for_scope_bytes(scope_bytes) {
-            let rel = generation.files.dir_path(dir);
+            let rel = generation.files.try_dir_path(dir)?;
             if !scope.contains_dir(rel) {
                 continue;
             }
             if !filter.allows(&rel_bytes_to_path(rel), true) {
+                continue;
+            }
+            if filter_symlinks && !entry_not_symlinked(enrolled_root, rel) {
                 continue;
             }
             let display_rel = scope.strip_for_display(rel);

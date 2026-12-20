@@ -695,3 +695,123 @@ fn indexed_and_auto_respect_limit_and_context() {
     assert!(text.contains("-3-after 0"), "{text}");
     assert!(text.contains("\n--\n"), "context groups separated: {text}");
 }
+
+#[test]
+fn include_sensitive_index_builds_print_warning_once() {
+    let repo = TempRepo::new();
+    repo.write("keep.txt", "needle\n");
+    repo.write(".env", "needle secret\n");
+
+    let out = repo.run(&["index", "add", ".", "--include-sensitive", "--hidden"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert_eq!(
+        err.matches("warning: --include-sensitive").count(),
+        1,
+        "stderr: {err:?}"
+    );
+    assert!(err.contains("results may contain secrets"), "{err:?}");
+
+    let out = repo.run(&["index", "rebuild", "--include-sensitive", "--hidden"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert_eq!(
+        err.matches("warning: --include-sensitive").count(),
+        1,
+        "stderr: {err:?}"
+    );
+
+    // A build without the flag stays quiet.
+    let out = repo.run(&["index", "rebuild"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn relative_seek_data_dir_is_rejected() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle\n");
+    for args in [
+        vec!["index", "list"],
+        vec!["index", "add", "."],
+        vec!["needle", "."],
+    ] {
+        let out = run_seek_with(Path::new("relative-data-dir"), repo.root(), &args, &[]);
+        assert_eq!(code(&out), 2, "{args:?} stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("SEEK_DATA_DIR must be an absolute path"),
+            "{args:?} stderr: {err:?}"
+        );
+        assert!(!repo.path("relative-data-dir").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn management_output_escapes_control_characters_in_paths() {
+    fn assert_inert(bytes: &[u8], what: &str) {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!bytes.contains(&0x1b), "{what} leaked raw ESC: {text:?}");
+        assert!(!bytes.contains(&0x07), "{what} leaked raw BEL: {text:?}");
+    }
+
+    let repo = TempRepo::new();
+    let evil = "evil\x1b]0;PWNED\x07root";
+    repo.write(&format!("{evil}/needle.txt"), "needle here\n");
+
+    // index add result line.
+    let out = repo.run(&["index", "add", evil]);
+    assert_eq!(code(&out), 0, "stderr: {:?}", stderr(&out));
+    assert_inert(&out.stdout, "index add stdout");
+    assert_inert(&out.stderr, "index add stderr");
+    let text = stdout(&out);
+    assert!(
+        text.contains("evil\\x1B]0;PWNED\\x07root"),
+        "escaped path expected in add output: {text:?}"
+    );
+
+    // index list table.
+    let out = repo.run(&["index", "list"]);
+    assert_eq!(code(&out), 0, "stderr: {:?}", stderr(&out));
+    assert_inert(&out.stdout, "index list stdout");
+    assert_inert(&out.stderr, "index list stderr");
+    let text = stdout(&out);
+    assert!(
+        text.contains("evil\\x1B]0;PWNED\\x07root"),
+        "escaped path expected in list output: {text:?}"
+    );
+
+    // index status detail.
+    let out = repo.run(&["index", "status"]);
+    assert_eq!(code(&out), 0, "stderr: {:?}", stderr(&out));
+    assert_inert(&out.stdout, "index status stdout");
+    assert_inert(&out.stderr, "index status stderr");
+    let text = stdout(&out);
+    assert!(
+        text.contains("evil\\x1B]0;PWNED\\x07root"),
+        "escaped path expected in status output: {text:?}"
+    );
+
+    // Fatal error message (missing path with ESC/BEL).
+    let bad = "/missing\x1b[31mERR\x07";
+    let out = repo.run(&["needle", bad]);
+    assert_eq!(code(&out), 2);
+    assert_inert(&out.stdout, "fatal error stdout");
+    assert_inert(&out.stderr, "fatal error stderr");
+    let err = stderr(&out);
+    assert!(
+        err.contains("error: path not found: /missing\\x1B[31mERR\\x07"),
+        "escaped fatal error expected: {err:?}"
+    );
+
+    // Per-root failure inside `index add` is escaped too.
+    let out = repo.run(&["index", "add", bad]);
+    assert_eq!(code(&out), 2);
+    assert_inert(&out.stderr, "index add error stderr");
+    assert!(
+        stderr(&out).contains("\\x1B[31mERR\\x07"),
+        "{}",
+        stderr(&out)
+    );
+}
