@@ -83,6 +83,33 @@ impl Scope {
             && rel[self.rel_path.len()] == b'/'
     }
 
+    /// Enrolled-root-relative path of the scope's root directory. For a
+    /// single-file scope this is the file's parent directory (empty when the
+    /// file sits directly in the enrolled root).
+    pub fn root_rel(&self) -> &[u8] {
+        if !self.file_only {
+            return &self.rel_path;
+        }
+        match self.rel_path.iter().rposition(|&byte| byte == b'/') {
+            Some(index) => &self.rel_path[..index],
+            None => b"",
+        }
+    }
+
+    /// Path relative to the scope root directory (the explicit `PATH` root
+    /// used for filtering): for an ordinary directory scope this strips
+    /// `root_rel()`, and for a single-file scope it yields the file's basename.
+    pub fn path_from_root<'a>(&self, rel: &'a [u8]) -> &'a [u8] {
+        let root = self.root_rel();
+        if root.is_empty() {
+            rel
+        } else if rel.len() > root.len() && rel.starts_with(root) && rel[root.len()] == b'/' {
+            &rel[root.len() + 1..]
+        } else {
+            rel
+        }
+    }
+
     /// Strip the scope prefix, yielding a path relative to the search root
     /// (the `PATH` argument) for display.
     pub fn strip_for_display<'a>(&self, rel: &'a [u8]) -> &'a [u8] {
@@ -874,6 +901,7 @@ fn index_remove(selectors: &[PathBuf], yes: bool) -> Result<i32> {
     let mut registry = Registry::load(&paths)?;
     let mut failed = false;
     let mut declined = false;
+    let mut removed_any = false;
 
     for selector in selectors {
         let root = match registry.resolve_selector(selector) {
@@ -912,26 +940,32 @@ fn index_remove(selectors: &[PathBuf], yes: bool) -> Result<i32> {
                 continue;
             }
         };
-        registry.roots.retain(|entry| entry.id != root.id);
-        if let Err(err) = registry.save(&paths) {
-            report_error(&err);
-            failed = true;
-            continue;
-        }
         let root_dir = paths.root_dir(&id);
-        if let Err(source) = remove_dir_if_exists(&root_dir) {
+        let removal = remove_dir_if_exists(&root_dir);
+        drop(lock);
+        if let Err(source) = removal {
+            // Keep the registry entry when its index directory could not be
+            // removed so the registry still reflects the root.
             report_error(&SeekError::Io {
                 path: root_dir,
                 source,
             });
             failed = true;
+            continue;
         }
-        drop(lock);
+        // Remove from memory only after the directory is gone; persisted once
+        // after the loop so a failed removal never drops an entry.
+        registry.roots.retain(|entry| entry.id != root.id);
+        removed_any = true;
         println!(
             "Removed {} (id {})",
             escape_text(&root.path),
             escape_text(&root.id)
         );
+    }
+    if removed_any && let Err(err) = registry.save(&paths) {
+        report_error(&err);
+        failed = true;
     }
     drop(registry_lock);
     Ok(if failed {
@@ -966,9 +1000,15 @@ fn index_clear(yes: bool) -> Result<i32> {
         }
     }
     let mut failed = false;
+    let mut removed = 0usize;
+    // Roots whose lock could not be taken or whose directory could not be
+    // removed stay enrolled (and are persisted) so the registry never loses
+    // entries whose index still exists.
+    let mut kept: Vec<EnrolledRoot> = Vec::new();
     for root in &roots {
         let Some(id) = root.root_id() else {
             failed = true;
+            kept.push(root.clone());
             continue;
         };
         let lock = match RootLock::acquire_for(&paths, id, &root.path_buf(), DEFAULT_LOCK_TIMEOUT) {
@@ -976,22 +1016,31 @@ fn index_clear(yes: bool) -> Result<i32> {
             Err(err) => {
                 report_error(&err);
                 failed = true;
+                kept.push(root.clone());
                 continue;
             }
         };
         let root_dir = paths.root_dir(&id);
-        if let Err(source) = remove_dir_if_exists(&root_dir) {
-            report_error(&SeekError::Io {
-                path: root_dir,
-                source,
-            });
-            failed = true;
-        }
+        let removal = remove_dir_if_exists(&root_dir);
         drop(lock);
+        match removal {
+            Ok(()) => removed += 1,
+            Err(source) => {
+                report_error(&SeekError::Io {
+                    path: root_dir,
+                    source,
+                });
+                failed = true;
+                kept.push(root.clone());
+            }
+        }
     }
-    registry.roots.clear();
-    registry.save(&paths)?;
+    registry.roots = kept;
+    if let Err(err) = registry.save(&paths) {
+        report_error(&err);
+        failed = true;
+    }
     drop(registry_lock);
-    println!("Cleared {} enrolled roots", roots.len());
+    println!("Cleared {removed} enrolled roots");
     Ok(if failed { 2 } else { 0 })
 }

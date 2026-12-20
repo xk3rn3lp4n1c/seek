@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use serde_json::Value;
 
 #[test]
 fn literal_basic_single_match() {
@@ -1527,4 +1528,157 @@ fn huge_thread_count_is_clamped_without_panicking() {
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     let records = parse_ndjson(&out.stdout);
     assert_eq!(records_of(&records, "match").len(), 1);
+}
+
+#[test]
+fn regex_zero_length_alternatives_do_not_hide_non_empty_matches() {
+    let repo = TempRepo::new();
+    repo.write(
+        "t.txt",
+        "TODO here\nhere\nxTODOhere\nxhere\nxxx word\nan error here\nTODO\n",
+    );
+
+    let search = |args: &[&str]| -> Vec<(u64, u64, String, Value)> {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--threads", "1", "--json", "."]);
+        let out = repo.run(&full);
+        assert_eq!(code(&out), 0, "args {args:?} stderr: {}", stderr(&out));
+        parse_ndjson(&out.stdout)
+            .into_iter()
+            .filter(|record| record["type"] == "match")
+            .map(|record| {
+                (
+                    record["line"].as_u64().unwrap(),
+                    record["col"].as_u64().unwrap(),
+                    record["text"].as_str().unwrap().to_string(),
+                    record["ranges"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    // `^|TODO`: the zero-length `^` alternative must not swallow `TODO`.
+    for pattern in ["^|TODO", "TODO|^"] {
+        let hits = search(&["--regex", pattern]);
+        assert_eq!(
+            hits,
+            vec![
+                (1, 1, "TODO here".to_string(), serde_json::json!([[0, 4]])),
+                (3, 2, "xTODOhere".to_string(), serde_json::json!([[1, 5]])),
+                (7, 1, "TODO".to_string(), serde_json::json!([[0, 4]])),
+            ],
+            "pattern {pattern}"
+        );
+    }
+
+    // `^TODO` stays anchored.
+    let hits = search(&["--regex", "^TODO"]);
+    assert_eq!(
+        hits.iter().map(|hit| (hit.0, hit.1)).collect::<Vec<_>>(),
+        vec![(1, 1), (7, 1)]
+    );
+
+    // `(^|TODO)here`: matches `here` at line start and `TODOhere` anywhere.
+    let hits = search(&["--regex", "(^|TODO)here"]);
+    assert_eq!(
+        hits,
+        vec![
+            (2, 1, "here".to_string(), serde_json::json!([[0, 4]])),
+            (3, 2, "xTODOhere".to_string(), serde_json::json!([[1, 9]])),
+        ]
+    );
+
+    // `x*|word`: the empty `x*` at every position does not hide `word`.
+    let hits = search(&["--regex", "x*|word"]);
+    let line5: Vec<_> = hits.iter().filter(|hit| hit.0 == 5).collect();
+    assert_eq!(line5.len(), 1, "hits: {hits:?}");
+    assert_eq!(line5[0].1, 1);
+    assert_eq!(line5[0].3, serde_json::json!([[0, 3], [4, 8]]));
+
+    // `\b|error`: word-boundary-only alternatives are dropped.
+    let hits = search(&["--regex", r"\b|error"]);
+    assert_eq!(
+        hits.iter().map(|hit| (hit.0, hit.1)).collect::<Vec<_>>(),
+        vec![(6, 4)]
+    );
+
+    // Case-insensitive variant.
+    let hits = search(&["--regex", "--ignore-case", "^|todo"]);
+    assert_eq!(
+        hits.iter().map(|hit| (hit.0, hit.1)).collect::<Vec<_>>(),
+        vec![(1, 1), (3, 2), (7, 1)]
+    );
+
+    // Normal patterns are unaffected and invalid regexes still exit 2.
+    let hits = search(&["--regex", "TODO|error"]);
+    assert_eq!(
+        hits.iter().map(|hit| (hit.0, hit.1)).collect::<Vec<_>>(),
+        vec![(1, 1), (3, 2), (6, 4), (7, 1)]
+    );
+    let out = repo.run(&["--regex", "(", "."]);
+    assert_eq!(code(&out), 2);
+    assert!(
+        stderr(&out).to_lowercase().contains("regex"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// NB11 regression: `limit_reached` is only reported when a result is actually
+/// suppressed by `--limit`; exactly N results with `--limit N` is not truncated.
+#[test]
+fn limit_reached_only_when_a_result_is_suppressed() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle 1\nneedle 2\nneedle 3\n");
+
+    for (limit, expected_results, expected_reached) in [
+        ("1", 1u64, true),
+        ("2", 2, true),
+        ("3", 3, false),
+        ("4", 3, false),
+        ("0", 3, false),
+    ] {
+        let out = repo.run(&["needle", "--limit", limit, "--threads", "1", "--json", "."]);
+        assert_eq!(code(&out), 0, "limit {limit}: {}", stderr(&out));
+        let records = parse_ndjson(&out.stdout);
+        assert_eq!(
+            records_of(&records, "match").len() as u64,
+            expected_results,
+            "limit {limit}"
+        );
+        let summary = summary_of(&records);
+        assert_eq!(summary["results"], expected_results, "limit {limit}");
+        assert_eq!(
+            summary["limit_reached"],
+            Value::Bool(expected_reached),
+            "limit {limit}: {summary}"
+        );
+    }
+
+    // Stats block mirrors the JSON flag.
+    let out = repo.run(&["needle", "--limit", "3", "--threads", "1", "--stats", "."]);
+    assert!(
+        stderr(&out).contains("limit reached: no"),
+        "{}",
+        stderr(&out)
+    );
+    let out = repo.run(&["needle", "--limit", "2", "--threads", "1", "--stats", "."]);
+    assert!(
+        stderr(&out).contains("limit reached: yes"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Exactly N results spread across files with `--limit N`.
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle a\n");
+    repo.write("b.txt", "needle b\n");
+    let out = repo.run(&["needle", "--limit", "2", "--threads", "1", "--json", "."]);
+    let records = parse_ndjson(&out.stdout);
+    assert_eq!(records_of(&records, "match").len(), 2);
+    assert_eq!(summary_of(&records)["limit_reached"], false);
+    let out = repo.run(&["needle", "--limit", "1", "--threads", "1", "--json", "."]);
+    let records = parse_ndjson(&out.stdout);
+    assert_eq!(records_of(&records, "match").len(), 1);
+    assert_eq!(summary_of(&records)["limit_reached"], true);
 }

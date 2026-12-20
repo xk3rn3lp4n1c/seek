@@ -353,8 +353,8 @@ fn indexed_and_auto_result_sets_equal_direct_scan() {
         assert_eq!(indexed_summary.mode, ExecMode::Indexed);
         assert!(matches!(indexed_summary.freshness, Freshness::Snapshot(_)));
         let snapshot = match &indexed_summary.freshness {
-            Freshness::Snapshot(info) => info,
-            Freshness::Live => panic!("strict indexed must be a snapshot"),
+            Freshness::Snapshot(Some(info)) => info,
+            other => panic!("strict indexed must carry a snapshot record, got {other:?}"),
         };
         assert_eq!(snapshot.generation, generation_number);
         assert_eq!(indexed_summary.roots.len(), 1);

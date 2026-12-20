@@ -747,3 +747,73 @@ fn without_follow_ignores_symlinked_ancestors_from_follow_index() {
         "{paths:?}"
     );
 }
+
+/// B1 regression: an explicitly passed PATH is the filtering root. `--mode
+/// auto` must match `--mode scan` for directories and single files inside
+/// default-skip, hidden, gitignored and sensitive directories.
+#[test]
+fn explicit_path_inside_excluded_directory_matches_scan() {
+    let repo = TempRepo::new();
+    repo.mkdir(".git");
+    repo.write(".gitignore", "ignored/\n");
+    repo.write(".env", "NEEDLE=secret\n");
+    repo.write("node_modules/pkg/a.js", "const NEEDLE = 1;\n");
+    repo.write(".hidden/sub/x.txt", "NEEDLE hidden\n");
+    repo.write("ignored/deep/y.txt", "NEEDLE ignored\n");
+    repo.write("vendor/lib.rs", "NEEDLE vendor\n");
+    repo.write("src/main.rs", "NEEDLE root\n");
+    backdate_tree(repo.root(), 30);
+    let out = repo.run(&["index", "add", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    // Explicit directories: content, --file and --dir queries.
+    let dirs: [(&str, &str, Option<&str>); 4] = [
+        ("node_modules", "a.js", Some("pkg")),
+        (".hidden", "x.txt", Some("sub")),
+        ("ignored", "y.txt", Some("deep")),
+        ("vendor", "lib.rs", None),
+    ];
+    for (dir, file_name, subdir) in dirs {
+        compare_modes(&repo, &["NEEDLE", "--json", dir]);
+        compare_modes(&repo, &["--file", file_name, "--json", dir]);
+        if let Some(subdir) = subdir {
+            compare_modes(&repo, &["--dir", subdir, "--json", dir]);
+        }
+    }
+
+    // Explicit single-file paths inside each excluded directory.
+    for file in [
+        "node_modules/pkg/a.js",
+        ".hidden/sub/x.txt",
+        "ignored/deep/y.txt",
+        "vendor/lib.rs",
+    ] {
+        compare_modes(&repo, &["NEEDLE", "--json", file]);
+        compare_modes(
+            &repo,
+            &[
+                "--file",
+                &file[file.rfind('/').unwrap() + 1..],
+                "--json",
+                file,
+            ],
+        );
+    }
+
+    // Sanity: the ordinary full-root query still excludes all of them.
+    let records = parse_ndjson(
+        &repo
+            .run(&["NEEDLE", "--mode", "auto", "--json", "."])
+            .stdout,
+    );
+    let paths = result_paths(&records);
+    assert_eq!(paths, vec!["src/main.rs".to_string()], "{paths:?}");
+
+    // Explicit sensitive file roots are still rejected by depth-0
+    // classification in both scan and auto.
+    let scan = repo.run(&["NEEDLE", "--mode", "scan", "--json", ".env"]);
+    let auto = repo.run(&["NEEDLE", "--mode", "auto", "--json", ".env"]);
+    assert!(records_of(&parse_ndjson(&scan.stdout), "match").is_empty());
+    assert!(records_of(&parse_ndjson(&auto.stdout), "match").is_empty());
+    assert_eq!(code(&scan), code(&auto));
+}

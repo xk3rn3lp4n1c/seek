@@ -20,7 +20,7 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use super::Scope;
 use crate::error::Result;
 use crate::policy::FilterConfig;
-use crate::scanner::{self, mtime_ns};
+use crate::scanner::{self, SkipReason, mtime_ns};
 use crate::search::{PruneCounts, ReconcileCounts, SkipCounts};
 use crate::storage::generation::Generation;
 use crate::storage::path_to_rel_bytes;
@@ -68,6 +68,7 @@ struct LiveCollector {
 }
 
 struct LiveVisitor {
+    /// Enrolled root: live entries are reported relative to this path.
     root: PathBuf,
     scope: Scope,
     collector: Arc<Mutex<LiveCollector>>,
@@ -146,7 +147,66 @@ impl<'s> ParallelVisitorBuilder<'s> for LiveVisitorBuilder {
     }
 }
 
+enum SingleFileOutcome {
+    Live(LiveEntry),
+    Skip(SkipReason),
+    Missing,
+}
+
+/// Classify and stat an explicit single-file scope root like a depth-0 walk
+/// entry: sensitive basename, symlink, non-regular, extension and size checks
+/// apply; hidden/ignore/default-skip rules and ancestor components do not
+/// (matching `seek --mode scan` on an explicit file PATH).
+fn live_single_file(rel: &[u8], root_abs: &Path, cfg: &FilterConfig) -> SingleFileOutcome {
+    let basename = rel.rsplit(|&byte| byte == b'/').next().unwrap_or(rel);
+    let name = String::from_utf8_lossy(basename);
+    if !cfg.include_sensitive && crate::policy::is_sensitive_file_name(&name) {
+        return SingleFileOutcome::Skip(SkipReason::Sensitive);
+    }
+    let abs = root_abs.join(crate::storage::rel_bytes_to_path(rel));
+    let link_meta = match std::fs::symlink_metadata(&abs) {
+        Ok(meta) => meta,
+        Err(_) => return SingleFileOutcome::Missing,
+    };
+    let is_symlink = link_meta.file_type().is_symlink();
+    if is_symlink && !cfg.follow_links {
+        return SingleFileOutcome::Skip(SkipReason::Symlink);
+    }
+    let metadata = if is_symlink {
+        match std::fs::metadata(&abs) {
+            Ok(meta) => meta,
+            Err(_) => return SingleFileOutcome::Missing,
+        }
+    } else {
+        link_meta
+    };
+    if !metadata.is_file() {
+        return SingleFileOutcome::Skip(SkipReason::NonRegular);
+    }
+    if !cfg.ext.is_empty() {
+        let ext = scanner::file_ext(&abs);
+        if !ext.is_some_and(|ext| cfg.ext.iter().any(|allowed| allowed == &ext)) {
+            return SingleFileOutcome::Skip(SkipReason::Ext);
+        }
+    }
+    let size = metadata.len();
+    if cfg.max_file_size > 0 && size > cfg.max_file_size {
+        return SingleFileOutcome::Skip(SkipReason::TooLarge);
+    }
+    SingleFileOutcome::Live(LiveEntry {
+        rel_path: rel.to_vec(),
+        size,
+        mtime_ns: mtime_ns(&metadata),
+    })
+}
+
 /// Compare a generation's `files.bin` with the live filesystem under `scope`.
+///
+/// The walk starts at the scope root (the explicit `PATH` inside `root_abs`)
+/// and applies the query's filters relative to that root, matching direct-scan
+/// semantics: ancestors above the scope root (hidden, gitignored, default-skip
+/// or sensitive directories) never reject scoped results. Live entries and doc
+/// ids are still expressed relative to the enrolled `root_abs`.
 pub fn reconcile(
     generation: &Generation,
     root_abs: &Path,
@@ -156,26 +216,55 @@ pub fn reconcile(
 ) -> Result<ReconcileDiff> {
     let mut walk_cfg = cfg.clone();
     walk_cfg.threads = threads.max(1);
-    let collector = Arc::new(Mutex::new(LiveCollector::default()));
-    let (builder, counters) = scanner::walk_builder_counted(root_abs, &walk_cfg);
-    let mut visitor_builder = LiveVisitorBuilder {
-        root: root_abs.to_path_buf(),
-        scope: scope.clone(),
-        collector: collector.clone(),
-    };
-    builder.build_parallel().visit(&mut visitor_builder);
-    let mut live = {
-        let mut guard = collector.lock().expect("reconcile collector lock");
-        std::mem::take(&mut *guard)
+
+    let mut live = LiveCollector::default();
+    let (skipped, pruned) = if scope.file_only {
+        let mut skipped = SkipCounts::default();
+        let mut pruned = PruneCounts::default();
+        match live_single_file(&scope.rel_path, root_abs, &walk_cfg) {
+            SingleFileOutcome::Live(entry) => live.files.push(entry),
+            SingleFileOutcome::Skip(reason) => match reason {
+                SkipReason::Sensitive => pruned.sensitive += 1,
+                SkipReason::Symlink => pruned.symlink += 1,
+                SkipReason::Ext => skipped.ext += 1,
+                SkipReason::TooLarge => skipped.too_large += 1,
+                SkipReason::Binary
+                | SkipReason::Unreadable
+                | SkipReason::DefaultDir
+                | SkipReason::NonRegular => {}
+            },
+            SingleFileOutcome::Missing => {}
+        }
+        (skipped, pruned)
+    } else {
+        let root_rel = scope.root_rel();
+        let walk_root = if root_rel.is_empty() {
+            root_abs.to_path_buf()
+        } else {
+            root_abs.join(crate::storage::rel_bytes_to_path(root_rel))
+        };
+        let collector = Arc::new(Mutex::new(LiveCollector::default()));
+        let (builder, counters) = scanner::walk_builder_counted(&walk_root, &walk_cfg);
+        let mut visitor_builder = LiveVisitorBuilder {
+            root: root_abs.to_path_buf(),
+            scope: scope.clone(),
+            collector: collector.clone(),
+        };
+        builder.build_parallel().visit(&mut visitor_builder);
+        let collected = {
+            let mut guard = collector.lock().expect("reconcile collector lock");
+            std::mem::take(&mut *guard)
+        };
+        let mut skipped = counters.skipped();
+        skipped.unreadable += collected.errors;
+        let pruned = counters.pruned();
+        live = collected;
+        (skipped, pruned)
     };
     live.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     live.files.dedup_by(|a, b| a.rel_path == b.rel_path);
     live.dirs.sort();
     live.dirs.dedup();
-
-    let mut skipped = counters.skipped();
-    skipped.unreadable += live.errors;
-    let pruned = counters.pruned();
 
     let files = &generation.files;
     let built_at_ns = i64::try_from(generation.meta.built_at_unix_ns).unwrap_or(i64::MAX);

@@ -1259,9 +1259,9 @@ fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return "0".to_string();
     }
-    if bytes % (1024 * 1024) == 0 {
+    if bytes.is_multiple_of(1024 * 1024) {
         format!("{}M", bytes / (1024 * 1024))
-    } else if bytes % 1024 == 0 {
+    } else if bytes.is_multiple_of(1024) {
         format!("{}K", bytes / 1024)
     } else {
         format!("{bytes}B")

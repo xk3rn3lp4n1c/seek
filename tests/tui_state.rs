@@ -16,8 +16,8 @@ use seek::search::{
     MatchEvent, RunSummary, SearchEvent, SearchMode, SearchOptions, Stats, Target,
 };
 use seek::tui::app::{
-    App, AppEvent, Command, PreviewState, RowKind, StatusState, TUI_RESULT_CAP, Update,
-    expand_tabs_with_ranges, parse_ext_list,
+    App, AppEvent, Command, PreviewResult, PreviewState, RowKind, StatusState, TUI_RESULT_CAP,
+    Update, expand_tabs_with_ranges, parse_ext_list,
 };
 use seek::tui::editor::{Platform, command_from_spec, editor_command_resolved, fallback_opener};
 use seek::tui::terminal_check_error;
@@ -856,17 +856,50 @@ fn warnings_are_collected_and_done_without_results_clears_preview() {
 }
 
 #[test]
-fn preview_events_apply_only_when_accepting() {
+fn preview_events_apply_only_when_accepting_and_seq_matches() {
     let mut app = App::new(base_options());
     let state = PreviewState::Error("nope".to_string());
-    app.update(AppEvent::Preview(state.clone()));
+    // A result tagged with an older request sequence is dropped.
+    app.update(AppEvent::Preview(PreviewResult {
+        seq: app.preview_seq + 1,
+        state: state.clone(),
+    }));
+    assert_eq!(app.preview, PreviewState::Empty);
+    app.update(AppEvent::Preview(PreviewResult {
+        seq: app.preview_seq,
+        state: state.clone(),
+    }));
     assert_eq!(app.preview, state);
 
     // Starting a search flips accepting off until a preview is requested.
     type_text(&mut app, "needle");
     let _ = ticks(&mut app, 4);
-    app.update(AppEvent::Preview(PreviewState::Error("stale".to_string())));
+    app.update(AppEvent::Preview(PreviewResult {
+        seq: app.preview_seq,
+        state: PreviewState::Error("stale".to_string()),
+    }));
     assert_eq!(app.preview, PreviewState::Empty);
+
+    // After a new preview request, only the matching sequence is applied.
+    app.preview_accepting = true;
+    app.preview_seq = 7;
+    app.update(AppEvent::Preview(PreviewResult {
+        seq: 6,
+        state: PreviewState::Error("old request".to_string()),
+    }));
+    assert_ne!(
+        app.preview,
+        PreviewState::Error("old request".to_string()),
+        "stale seq must be ignored"
+    );
+    app.update(AppEvent::Preview(PreviewResult {
+        seq: 7,
+        state: PreviewState::Error("current request".to_string()),
+    }));
+    assert_eq!(
+        app.preview,
+        PreviewState::Error("current request".to_string())
+    );
 }
 
 // ── Render tests (TestBackend) ──────────────────────────────────────────────
@@ -1492,10 +1525,11 @@ fn worker_engine_search_and_preview_flow() {
         preview_cmd.2,
         preview_cmd.3,
     );
-    let state = preview
+    let result = preview
         .recv_timeout(Duration::from_secs(5))
         .expect("preview result");
-    app.update(AppEvent::Preview(state));
+    assert_eq!(result.seq, preview_cmd.0, "worker echoes the request seq");
+    app.update(AppEvent::Preview(result));
     match &app.preview {
         PreviewState::File {
             lines,

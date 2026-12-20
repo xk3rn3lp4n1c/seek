@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Sender, bounded};
 use rayon::prelude::*;
 
 use self::fuzzy::{FuzzyCandidate, FuzzyQuery, fuzzy_rank_with_pool};
@@ -36,7 +36,7 @@ use crate::daemon;
 use crate::error::{Result, SeekError};
 use crate::indexer::Scope;
 use crate::indexer::reconcile::{self, ReconcileDiff, excluded_doc_ids, removed_dir_ids};
-use crate::policy::{FilterConfig, IndexPolicy, PathFilter};
+use crate::policy::{FilterConfig, IndexPolicy, PathFilter, is_sensitive_file_name};
 use crate::scanner::{
     self, FileItem, LimitState, ScanContext, SkipReason, SkipReasonOrIo, scan_parallel,
     search_content,
@@ -602,10 +602,15 @@ pub trait EventSink {
 // ── Summary model ───────────────────────────────────────────────────────────
 
 /// Freshness of the result set.
+///
+/// `Snapshot(None)` reports snapshot freshness without a single global
+/// snapshot record: this happens for multi-root strict-indexed runs whose
+/// roots are on different generations (per-root generation data stays in
+/// `roots[]`).
 #[derive(Clone, Debug)]
 pub enum Freshness {
     Live,
-    Snapshot(SnapshotInfo),
+    Snapshot(Option<SnapshotInfo>),
 }
 
 impl Freshness {
@@ -1166,7 +1171,7 @@ impl<'a> Engine<'a> {
         let mut extra_warnings = 0u64;
         let mut stats = Stats::default();
         let mut root_outcomes: Vec<RootOutcome> = Vec::with_capacity(planned.roots.len());
-        let mut snapshot_info: Option<SnapshotInfo> = None;
+        let mut snapshot_infos: Vec<SnapshotInfo> = Vec::new();
         let mut stop = false;
 
         if opts.include_sensitive {
@@ -1290,10 +1295,8 @@ impl<'a> Engine<'a> {
             };
             results += exec.results;
             merge_stats(&mut stats, &exec.stats);
-            if snapshot_info.is_none()
-                && let Some(info) = exec.snapshot_info
-            {
-                snapshot_info = Some(info);
+            if let Some(info) = exec.snapshot_info {
+                snapshot_infos.push(info);
             }
             root_outcomes.push(RootOutcome {
                 root_id: root.root_id,
@@ -1326,8 +1329,20 @@ impl<'a> Engine<'a> {
             ExecMode::Scan
         };
         let freshness = if mode == ExecMode::Indexed && !any_scan {
-            match snapshot_info {
-                Some(info) => Freshness::Snapshot(info),
+            match snapshot_infos.first() {
+                Some(first)
+                    if snapshot_infos
+                        .iter()
+                        .all(|info| info.generation == first.generation) =>
+                {
+                    // Every indexed root shares one generation number: report
+                    // the first root's snapshot record (per-root age/generation
+                    // details stay in `roots[]`).
+                    Freshness::Snapshot(Some(first.clone()))
+                }
+                // Multiple roots on different generations: no single global
+                // snapshot record; per-root data remains in `roots[]`.
+                Some(_) => Freshness::Snapshot(None),
                 None => Freshness::Live,
             }
         } else {
@@ -1397,7 +1412,7 @@ impl<'a> Engine<'a> {
         let mut candidates: Vec<FuzzyCandidate> = Vec::new();
         let mut root_outcomes: Vec<RootOutcome> = Vec::new();
         let mut stats = Stats::default();
-        let mut snapshot_info: Option<SnapshotInfo> = None;
+        let mut snapshot_infos: Vec<SnapshotInfo> = Vec::new();
         let mut stop = false;
 
         for planned_root in planned {
@@ -1417,13 +1432,11 @@ impl<'a> Engine<'a> {
                         fuzzy_candidates_from_table(opts, &root, &scope, generation)?;
                     stats.elapsed_index += index_started.elapsed();
                     candidates.extend(table_candidates);
-                    if snapshot_info.is_none() {
-                        snapshot_info = Some(SnapshotInfo {
-                            generation: generation.generation,
-                            built_at_unix_ms: generation.meta.built_at_unix_ms,
-                            age: generation.age(),
-                        });
-                    }
+                    snapshot_infos.push(SnapshotInfo {
+                        generation: generation.generation,
+                        built_at_unix_ms: generation.meta.built_at_unix_ms,
+                        age: generation.age(),
+                    });
                     root_outcomes.push(RootOutcome {
                         root_id: root.root_id,
                         path: root.abs_path.clone(),
@@ -1531,8 +1544,15 @@ impl<'a> Engine<'a> {
             ExecMode::Scan
         };
         let freshness = if mode == ExecMode::Indexed && !any_scan && !root_outcomes.is_empty() {
-            match snapshot_info {
-                Some(info) => Freshness::Snapshot(info),
+            match snapshot_infos.first() {
+                Some(first)
+                    if snapshot_infos
+                        .iter()
+                        .all(|info| info.generation == first.generation) =>
+                {
+                    Freshness::Snapshot(Some(first.clone()))
+                }
+                Some(_) => Freshness::Snapshot(None),
                 None => Freshness::Live,
             }
         } else {
@@ -1584,9 +1604,11 @@ fn emit_warning(
 }
 
 /// Emit one result event with `--limit` reservation. Returns `false` when the
-/// caller must stop (limit reached, cancellation, or sink break).
+/// caller must stop (a result was suppressed by the limit, cancellation, or
+/// sink break). When the last allowed result is emitted the call returns
+/// `true`; a later result attempt marks `limit_reached`.
 fn emit_result_event(sink: &mut dyn EventSink, limit: &LimitState, event: SearchEvent) -> bool {
-    if limit.reached() || limit.is_cancelled() {
+    if limit.is_cancelled() {
         return false;
     }
     if !limit.try_reserve() {
@@ -1596,7 +1618,7 @@ fn emit_result_event(sink: &mut dyn EventSink, limit: &LimitState, event: Search
         limit.stop();
         return false;
     }
-    !limit.reached()
+    !limit.is_cancelled()
 }
 
 fn basename_bytes(rel: &[u8]) -> &[u8] {
@@ -1680,17 +1702,6 @@ fn ancestors_are_real_dirs(root: &Path, rel: &[u8]) -> bool {
     true
 }
 
-/// True when `rel` neither traverses a symlinked ancestor nor is itself a
-/// symlink. Used to filter fuzzy table candidates when the index was built
-/// with `--follow` but the query does not follow links.
-fn entry_not_symlinked(root: &Path, rel: &[u8]) -> bool {
-    if !ancestors_are_real_dirs(root, rel) {
-        return false;
-    }
-    let abs = root.join(rel_bytes_to_path(rel));
-    !matches!(fs::symlink_metadata(&abs), Ok(meta) if meta.file_type().is_symlink())
-}
-
 /// Build the display path / absolute path for an enrolled-root-relative path.
 fn indexed_display(
     root: &SearchRoot,
@@ -1705,6 +1716,94 @@ fn indexed_display(
         abs: enrolled_root.join(rel_bytes_to_path(rel)),
         root: root.abs_path.clone(),
         root_id: root.root_id,
+    }
+}
+
+/// Absolute directory that acts as the filtering root for an explicit PATH
+/// inside an enrolled root: the enrolled root itself for a full-root scope,
+/// the scoped directory, or the parent directory of a single-file scope.
+fn scope_root_abs(scope: &Scope, enrolled_root: &Path) -> PathBuf {
+    let root_rel = scope.root_rel();
+    if root_rel.is_empty() {
+        enrolled_root.to_path_buf()
+    } else {
+        enrolled_root.join(rel_bytes_to_path(root_rel))
+    }
+}
+
+/// True when every ancestor of `rel` below the scope root is a real directory
+/// (not a symlink). Components above the scope root are not part of the walk
+/// when the user passes an explicit PATH, so they are not checked. For a
+/// single-file scope there are no intermediate components; the file itself is
+/// checked separately.
+fn scope_ancestors_are_real_dirs(scope: &Scope, enrolled_root: &Path, rel: &[u8]) -> bool {
+    if scope.file_only {
+        return true;
+    }
+    let root = scope_root_abs(scope, enrolled_root);
+    ancestors_are_real_dirs(&root, scope.path_from_root(rel))
+}
+
+/// True when `rel` is not a symlink and has no symlinked ancestors below the
+/// scope root (used for fuzzy candidates from a `--follow`-built table).
+fn entry_not_symlinked_in_scope(scope: &Scope, enrolled_root: &Path, rel: &[u8]) -> bool {
+    if !scope_ancestors_are_real_dirs(scope, enrolled_root, rel) {
+        return false;
+    }
+    let abs = enrolled_root.join(rel_bytes_to_path(rel));
+    !matches!(fs::symlink_metadata(&abs), Ok(meta) if meta.file_type().is_symlink())
+}
+
+/// Candidate re-filter rooted at the scope root (explicit PATH), matching the
+/// direct-scan semantics: directory roots bypass classification of the root
+/// itself (hidden/ignored/default-skip ancestors above the scope root do not
+/// reject candidates), while a single-file root is still classified like a
+/// depth-0 walk entry (sensitive basename etc.).
+struct ScopeFilter {
+    scope_rel_root: Vec<u8>,
+    file_only: bool,
+    include_sensitive: bool,
+    filter: Option<PathFilter>,
+}
+
+impl ScopeFilter {
+    fn new(scope: &Scope, enrolled_root: &Path, cfg: &FilterConfig) -> Result<Self> {
+        let scope_root = scope_root_abs(scope, enrolled_root);
+        let filter = if scope.file_only {
+            None
+        } else {
+            Some(PathFilter::new(&scope_root, cfg)?)
+        };
+        Ok(Self {
+            scope_rel_root: scope.root_rel().to_vec(),
+            file_only: scope.file_only,
+            include_sensitive: cfg.include_sensitive,
+            filter,
+        })
+    }
+
+    /// True when `rel` (enrolled-root-relative) passes the query's filter.
+    fn allows(&mut self, rel: &[u8], is_dir: bool) -> bool {
+        if self.file_only {
+            // Depth-0 classification for an explicit single-file root: only the
+            // basename is checked (ignore/hidden/default-dir rules never apply
+            // to a root entry, and ancestor components are not walked).
+            return self.include_sensitive || is_dir || !is_sensitive_file_name(&basename_str(rel));
+        }
+        let relative = if self.scope_rel_root.is_empty() {
+            rel
+        } else if rel.len() > self.scope_rel_root.len()
+            && rel.starts_with(&self.scope_rel_root)
+            && rel[self.scope_rel_root.len()] == b'/'
+        {
+            &rel[self.scope_rel_root.len() + 1..]
+        } else {
+            rel
+        };
+        self.filter
+            .as_mut()
+            .expect("directory scopes build a PathFilter")
+            .allows(&rel_bytes_to_path(relative), is_dir)
     }
 }
 
@@ -1779,6 +1878,50 @@ impl FileAtomics {
     }
 }
 
+/// Deliver a non-result event (context line, group marker, warning) from an
+/// indexed/live-scan worker. Once the limit budget is full these are dropped:
+/// the scan continues only to detect a further match and mark `limit_reached`.
+fn send_plain_target(
+    sender: &Sender<SearchEvent>,
+    limit: &LimitState,
+    event: SearchEvent,
+) -> ControlFlow<()> {
+    if limit.is_cancelled() {
+        return ControlFlow::Break(());
+    }
+    if limit.is_full() {
+        return ControlFlow::Continue(());
+    }
+    if sender.send(event).is_err() {
+        limit.stop();
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+/// Reserve a result slot and send one result event from a worker thread.
+/// Returns `Break` when a further result is suppressed by the limit (which
+/// marks `limit_reached`) or when the receiver went away.
+fn emit_result_target(
+    sender: &Sender<SearchEvent>,
+    limit: &LimitState,
+    event: SearchEvent,
+) -> ControlFlow<()> {
+    if limit.is_cancelled() {
+        return ControlFlow::Break(());
+    }
+    if !limit.try_reserve() {
+        return ControlFlow::Break(());
+    }
+    if sender.send(event).is_err() {
+        limit.stop();
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+/// Verify/read one enrolled-root-relative file and stream its match events
+/// directly into `sender` (bounded channel; no per-file event buffer).
 #[allow(clippy::too_many_arguments)]
 fn process_content_target(
     rel: &[u8],
@@ -1790,58 +1933,62 @@ fn process_content_target(
     source: EventSource,
     count_verified: bool,
     atomics: &FileAtomics,
-) -> Option<Vec<SearchEvent>> {
-    if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
-        return None;
+    limit: &LimitState,
+    sender: &Sender<SearchEvent>,
+) {
+    if !opts.follow_links && !scope_ancestors_are_real_dirs(scope, enrolled_root, rel) {
+        return;
     }
     let abs = enrolled_root.join(rel_bytes_to_path(rel));
     let display_path = indexed_display(root, scope, enrolled_root, rel);
+    let warning = |message: String, path: PathBuf| {
+        let _ = send_plain_target(
+            sender,
+            limit,
+            SearchEvent::Warning(WarningEvent {
+                message,
+                path: Some(path),
+            }),
+        );
+    };
     let link_meta = match fs::symlink_metadata(&abs) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
             atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
-            return Some(vec![SearchEvent::Warning(WarningEvent {
-                message: format!("cannot read {}: {err}", display_path.display),
-                path: Some(abs),
-            })]);
+            warning(format!("cannot read {}: {err}", display_path.display), abs);
+            return;
         }
     };
     let metadata = if link_meta.file_type().is_symlink() {
         if !opts.follow_links {
-            return None;
+            return;
         }
         match fs::metadata(&abs) {
             Ok(metadata) => metadata,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => {
                 atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
-                return Some(vec![SearchEvent::Warning(WarningEvent {
-                    message: format!("cannot read {}: {err}", display_path.display),
-                    path: Some(abs),
-                })]);
+                warning(format!("cannot read {}: {err}", display_path.display), abs);
+                return;
             }
         }
     } else {
         link_meta
     };
     if !metadata.is_file() {
-        return None;
+        return;
     }
     match scanner::read_candidate(&abs, opts.max_file_size) {
         Err(SkipReasonOrIo::Skip(reason)) => {
             atomics.record_skip(reason);
-            None
         }
         Err(SkipReasonOrIo::Io(err)) => {
             if err.kind() == std::io::ErrorKind::NotFound {
-                return None;
+                return;
             }
             atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
-            Some(vec![SearchEvent::Warning(WarningEvent {
-                message: format!("cannot read {}: {err}", display_path.display),
-                path: Some(abs),
-            })])
+            warning(format!("cannot read {}: {err}", display_path.display), abs);
         }
         Ok(content) => {
             atomics.files_searched.fetch_add(1, Ordering::Relaxed);
@@ -1851,45 +1998,53 @@ fn process_content_target(
             if count_verified {
                 atomics.verified.fetch_add(1, Ordering::Relaxed);
             }
-            let mut events: Vec<SearchEvent> = Vec::new();
-            let _ = search_content(&content.bytes, matcher, opts.context, &mut |item| {
+            let mut emit = |item: FileItem<'_>| -> ControlFlow<()> {
                 match item {
-                    FileItem::GroupStart => events.push(SearchEvent::GroupStart),
+                    FileItem::GroupStart => {
+                        send_plain_target(sender, limit, SearchEvent::GroupStart)
+                    }
                     FileItem::Match {
                         line,
                         col,
                         ranges,
                         line_bytes,
-                    } => events.push(SearchEvent::Match(MatchEvent {
-                        path: display_path.clone(),
-                        line,
-                        col,
-                        ranges: ranges.to_vec(),
-                        line_bytes: line_bytes.to_vec(),
-                        source,
-                    })),
-                    FileItem::Context { line, bytes } => {
-                        events.push(SearchEvent::Context(ContextEvent {
+                    } => emit_result_target(
+                        sender,
+                        limit,
+                        SearchEvent::Match(MatchEvent {
+                            path: display_path.clone(),
+                            line,
+                            col,
+                            ranges: ranges.to_vec(),
+                            line_bytes: line_bytes.to_vec(),
+                            source,
+                        }),
+                    ),
+                    FileItem::Context { line, bytes } => send_plain_target(
+                        sender,
+                        limit,
+                        SearchEvent::Context(ContextEvent {
                             path: display_path.clone(),
                             line,
                             bytes: bytes.to_vec(),
-                        }))
-                    }
+                        }),
+                    ),
                 }
-                ControlFlow::Continue(())
-            });
-            if events.is_empty() {
-                None
-            } else {
-                Some(events)
-            }
+            };
+            let _ = search_content(&content.bytes, matcher, opts.context, &mut emit);
         }
     }
 }
 
+/// Capacity of the bounded worker→sink channel for indexed verification and
+/// auto-mode live scans: keeps memory bounded per worker regardless of file
+/// match counts.
+const TARGET_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
 /// Verify/scan a list of enrolled-root-relative files in parallel, streaming
 /// events through a bounded channel to the calling thread (which owns the
-/// sink and the `--limit` budget).
+/// sink). Workers reserve `--limit` slots per match event, so matching stops
+/// as soon as a further result is suppressed.
 #[allow(clippy::too_many_arguments)]
 fn run_file_targets(
     pool: Option<&rayon::ThreadPool>,
@@ -1908,22 +2063,21 @@ fn run_file_targets(
     if targets.is_empty() {
         return (0, false);
     }
-    let threads = pool.map_or(1, |pool| pool.current_num_threads()).max(1);
-    let (tx, rx) = bounded::<Vec<SearchEvent>>((threads * 2).max(2));
+    let (tx, rx) = bounded::<SearchEvent>(TARGET_EVENT_CHANNEL_CAPACITY);
     let atomics = FileAtomics::default();
     let mut results = 0u64;
     let mut warnings = 0u64;
-    let mut stopped = false;
+    let mut sink_broke = false;
 
     std::thread::scope(|thread_scope| {
         let atomics_ref = &atomics;
         let sender = tx;
         let handle = thread_scope.spawn(move || {
-            let visit = |rel: &Vec<u8>, sender: &crossbeam_channel::Sender<Vec<SearchEvent>>| {
+            let visit = |rel: &Vec<u8>| {
                 if limit.reached() || limit.is_cancelled() {
                     return;
                 }
-                let events = process_content_target(
+                process_content_target(
                     rel,
                     root,
                     scope,
@@ -1933,76 +2087,36 @@ fn run_file_targets(
                     source,
                     count_verified,
                     atomics_ref,
+                    limit,
+                    &sender,
                 );
-                if let Some(events) = events
-                    && sender.send(events).is_err()
-                {
-                    limit.stop();
-                }
             };
             match pool {
                 Some(pool) => {
                     pool.install(|| {
-                        targets.par_iter().for_each(|rel| visit(rel, &sender));
+                        targets.par_iter().for_each(visit);
                     });
                 }
                 None => {
                     for rel in targets {
-                        visit(rel, &sender);
+                        visit(rel);
                     }
                 }
             }
         });
 
-        while let Ok(batch) = rx.recv() {
-            for event in batch {
-                let is_result = matches!(
-                    event,
-                    SearchEvent::Match(_)
-                        | SearchEvent::File(_)
-                        | SearchEvent::Dir(_)
-                        | SearchEvent::Fuzzy(_)
-                );
-                if is_result {
-                    if limit.reached() || limit.is_cancelled() {
-                        limit.stop();
-                        stopped = true;
-                        break;
-                    }
-                    if !limit.try_reserve() {
-                        stopped = true;
-                        break;
-                    }
-                    if sink.on_event(event).is_break() {
-                        limit.stop();
-                        stopped = true;
-                        break;
-                    }
-                    results += 1;
-                    if limit.reached() {
-                        stopped = true;
-                        break;
-                    }
-                } else if matches!(event, SearchEvent::Warning(_)) {
-                    warnings += 1;
-                    if sink.on_event(event).is_break() {
-                        limit.stop();
-                        stopped = true;
-                        break;
-                    }
-                } else {
-                    if limit.reached() || limit.is_cancelled() {
-                        stopped = true;
-                        break;
-                    }
-                    if sink.on_event(event).is_break() {
-                        limit.stop();
-                        stopped = true;
-                        break;
-                    }
-                }
+        while let Ok(event) = rx.recv() {
+            match &event {
+                SearchEvent::Match(_)
+                | SearchEvent::File(_)
+                | SearchEvent::Dir(_)
+                | SearchEvent::Fuzzy(_) => results += 1,
+                SearchEvent::Warning(_) => warnings += 1,
+                SearchEvent::GroupStart | SearchEvent::Context(_) => {}
             }
-            if stopped {
+            if sink.on_event(event).is_break() {
+                limit.stop();
+                sink_broke = true;
                 break;
             }
         }
@@ -2022,6 +2136,7 @@ fn run_file_targets(
     stats.skipped.binary += atomics.skipped_binary.load(Ordering::Relaxed);
     stats.skipped.unreadable += atomics.skipped_unreadable.load(Ordering::Relaxed);
     stats.warnings += warnings;
+    let stopped = sink_broke || limit.reached() || limit.is_cancelled();
     (results, stopped)
 }
 
@@ -2177,9 +2292,12 @@ fn execute_indexed_content(
         }
     };
     let excluded: HashSet<u32> = diff.as_ref().map(excluded_doc_ids).unwrap_or_default();
-    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let mut filter = ScopeFilter::new(scope, enrolled_root, &opts.filter_config())?;
     let mut targets: Vec<Vec<u8>> = Vec::new();
     for doc in doc_ids {
+        if limit.reached() || limit.is_cancelled() {
+            break;
+        }
         let rel = generation.files.try_doc_path(doc)?;
         if !scope.contains_path(rel) {
             continue;
@@ -2193,7 +2311,7 @@ fn execute_indexed_content(
         if !size_allowed(generation.files.try_meta(doc)?.size, opts.max_file_size) {
             continue;
         }
-        if !filter.allows(&rel_bytes_to_path(rel), false) {
+        if !filter.allows(rel, false) {
             continue;
         }
         targets.push(rel.to_vec());
@@ -2338,7 +2456,7 @@ fn execute_indexed_names(
     };
     let excluded: HashSet<u32> = diff.as_ref().map(excluded_doc_ids).unwrap_or_default();
     let removed_dirs: HashSet<u32> = diff.as_ref().map(removed_dir_ids).unwrap_or_default();
-    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let mut filter = ScopeFilter::new(scope, enrolled_root, &opts.filter_config())?;
     let scope_bytes = &scope.rel_path;
 
     let index_started = Instant::now();
@@ -2361,13 +2479,13 @@ fn execute_indexed_names(
                 if !size_allowed(meta.size, opts.max_file_size) {
                     continue;
                 }
-                if !filter.allows(&rel_bytes_to_path(rel), false) {
+                if !filter.allows(rel, false) {
                     continue;
                 }
                 if !name_matches_rel(name_matcher, rel) {
                     continue;
                 }
-                if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
+                if !opts.follow_links && !scope_ancestors_are_real_dirs(scope, enrolled_root, rel) {
                     continue;
                 }
                 // Verify the hit against the live filesystem so the snapshot never
@@ -2405,13 +2523,13 @@ fn execute_indexed_names(
                 if !scope.contains_dir(rel) || removed_dirs.contains(&dir) {
                     continue;
                 }
-                if !filter.allows(&rel_bytes_to_path(rel), true) {
+                if !filter.allows(rel, true) {
                     continue;
                 }
                 if !name_matches_rel(name_matcher, rel) {
                     continue;
                 }
-                if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, rel) {
+                if !opts.follow_links && !scope_ancestors_are_real_dirs(scope, enrolled_root, rel) {
                     continue;
                 }
                 let abs = enrolled_root.join(rel_bytes_to_path(rel));
@@ -2466,13 +2584,14 @@ fn execute_indexed_names(
                     if !name_matches_rel(name_matcher, &rel) {
                         continue;
                     }
-                    if !opts.follow_links && !ancestors_are_real_dirs(enrolled_root, &rel) {
+                    if !opts.follow_links
+                        && !scope_ancestors_are_real_dirs(scope, enrolled_root, &rel)
+                    {
                         continue;
                     }
                     let abs = enrolled_root.join(rel_bytes_to_path(&rel));
-                    let metadata = match fs::metadata(&abs) {
-                        Ok(metadata) if metadata.is_file() => metadata,
-                        _ => continue,
+                    let Some(metadata) = live_file_metadata(&abs, opts.follow_links) else {
+                        continue;
                     };
                     if !size_allowed(metadata.len(), opts.max_file_size) {
                         continue;
@@ -2584,7 +2703,7 @@ fn fuzzy_candidates_from_table(
         SeekError::Other("internal error: indexed root without enrolled path".to_string())
     })?;
     let scope_bytes = &scope.rel_path;
-    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let mut filter = ScopeFilter::new(scope, enrolled_root, &opts.filter_config())?;
     let mut out: Vec<FuzzyCandidate> = Vec::new();
     let want_files = matches!(opts.target, Target::FuzzyPath | Target::FuzzyFile);
     let want_dirs = matches!(opts.target, Target::FuzzyPath | Target::FuzzyDir);
@@ -2605,10 +2724,10 @@ fn fuzzy_candidates_from_table(
             if !size_allowed(generation.files.try_meta(doc)?.size, opts.max_file_size) {
                 continue;
             }
-            if !filter.allows(&rel_bytes_to_path(rel), false) {
+            if !filter.allows(rel, false) {
                 continue;
             }
-            if filter_symlinks && !entry_not_symlinked(enrolled_root, rel) {
+            if filter_symlinks && !entry_not_symlinked_in_scope(scope, enrolled_root, rel) {
                 continue;
             }
             let display_rel = scope.strip_for_display(rel);
@@ -2629,10 +2748,10 @@ fn fuzzy_candidates_from_table(
             if !scope.contains_dir(rel) {
                 continue;
             }
-            if !filter.allows(&rel_bytes_to_path(rel), true) {
+            if !filter.allows(rel, true) {
                 continue;
             }
-            if filter_symlinks && !entry_not_symlinked(enrolled_root, rel) {
+            if filter_symlinks && !entry_not_symlinked_in_scope(scope, enrolled_root, rel) {
                 continue;
             }
             let display_rel = scope.strip_for_display(rel);

@@ -3,19 +3,19 @@
 //! - **Phase A**: parallel metadata walk with the index policy → sorted docs
 //!   and dirs.
 //! - **Phase B**: bounded parallel content extraction (readable, non-binary,
-//!   within size limit), producing sorted unique trigrams per document; an
-//!   ordered aggregator feeds [`TrigramIndexBuilder`] in ascending doc-id order.
+//!   within size limit), producing sorted unique trigrams per document.
+//!   Documents are processed in ordered chunks: each chunk is extracted in
+//!   parallel and fed to [`TrigramIndexBuilder`] in ascending doc-id order, so
+//!   the reorder window stays bounded by the chunk size.
 //! - **Phase C**: write `files.bin`, `trigrams.bin`, `meta.json` into
 //!   `gen-N.tmp/` and publish via [`crate::storage::generation::publish`].
 //!
 //! The caller must hold the root writer lock and pass the target generation.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use rayon::prelude::*;
 
@@ -254,7 +254,7 @@ pub fn build_index(opts: &IndexBuildOptions<'_>) -> Result<BuildReport> {
     let pruned = counters.pruned();
     report_progress("read", 0, total_docs as u64);
 
-    // ── Phase B: bounded parallel extraction + ordered aggregation ──────
+    // ── Phase B: chunked parallel extraction + ordered aggregation ──────
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("seek-build-{index}"))
@@ -265,73 +265,60 @@ pub fn build_index(opts: &IndexBuildOptions<'_>) -> Result<BuildReport> {
     let mut doc_records: Vec<DocRecord> = Vec::with_capacity(total_docs);
     let mut processed = 0u32;
 
-    let channel_cap = threads.saturating_mul(2).max(2);
-    let (tx, rx) = bounded::<ExtractResult>(channel_cap);
-
-    std::thread::scope(|scope| -> Result<()> {
-        let files_ref = &files;
-        let root_abs = opts.root_abs;
-        let max_file_size = opts.policy.max_file_size;
-        let pool_ref = &pool;
-        let sender = tx;
-        let handle = scope.spawn(move || {
-            pool_ref.install(|| {
-                files_ref
-                    .par_iter()
-                    .enumerate()
-                    .for_each_with(sender, |tx, (i, file)| {
-                        let result = extract_one(i as u32, root_abs, file, max_file_size);
-                        let _ = tx.send(result);
-                    });
-            });
+    // Process documents in ordered chunks: extract one chunk in parallel, then
+    // feed results to the trigram builder in doc order. The reorder window is
+    // bounded by the chunk size (no corpus-sized buffer) and results are
+    // identical to a fully parallel extraction.
+    let chunk_size = threads.saturating_mul(8).max(16);
+    let root_abs = opts.root_abs;
+    let max_file_size = opts.policy.max_file_size;
+    for (chunk_index, chunk) in files.chunks(chunk_size).enumerate() {
+        let base_doc = (chunk_index * chunk_size) as u32;
+        let results: Vec<ExtractResult> = pool.install(|| {
+            chunk
+                .par_iter()
+                .enumerate()
+                .map(|(offset, file)| {
+                    extract_one(base_doc + offset as u32, root_abs, file, max_file_size)
+                })
+                .collect()
         });
-
-        let mut pending: BTreeMap<u32, ExtractResult> = BTreeMap::new();
-        let mut next_expected: u32 = 0;
-        while let Ok(result) = rx.recv() {
-            pending.insert(result.doc, result);
-            while let Some(ready) = pending.remove(&next_expected) {
-                if let Some(reason) = ready.skip {
-                    match reason {
-                        SkipReason::Ext => skipped.ext += 1,
-                        SkipReason::TooLarge => skipped.too_large += 1,
-                        SkipReason::Binary => skipped.binary += 1,
-                        SkipReason::Unreadable => skipped.unreadable += 1,
-                        SkipReason::Sensitive
-                        | SkipReason::DefaultDir
-                        | SkipReason::Symlink
-                        | SkipReason::NonRegular => {}
-                    }
-                }
-                let has_trigrams = !ready.trigrams.is_empty();
-                let file = &files[ready.doc as usize];
-                if has_trigrams {
-                    trigram_builder.add_doc(ready.doc, &ready.trigrams);
-                }
-                doc_records.push(DocRecord {
-                    rel_path: file.rel_path.clone(),
-                    size: file.size,
-                    mtime_ns: file.mtime_ns,
-                    has_trigrams,
-                });
-                let _ = ready.bytes;
-                next_expected += 1;
-                processed += 1;
-                if processed.is_multiple_of(128) {
-                    report_progress("read", processed as u64, total_docs as u64);
+        for ready in results {
+            if let Some(reason) = ready.skip {
+                match reason {
+                    SkipReason::Ext => skipped.ext += 1,
+                    SkipReason::TooLarge => skipped.too_large += 1,
+                    SkipReason::Binary => skipped.binary += 1,
+                    SkipReason::Unreadable => skipped.unreadable += 1,
+                    SkipReason::Sensitive
+                    | SkipReason::DefaultDir
+                    | SkipReason::Symlink
+                    | SkipReason::NonRegular => {}
                 }
             }
+            let has_trigrams = !ready.trigrams.is_empty();
+            let file = &files[ready.doc as usize];
+            if has_trigrams {
+                trigram_builder.add_doc(ready.doc, &ready.trigrams);
+            }
+            doc_records.push(DocRecord {
+                rel_path: file.rel_path.clone(),
+                size: file.size,
+                mtime_ns: file.mtime_ns,
+                has_trigrams,
+            });
+            let _ = ready.bytes;
+            processed += 1;
+            if processed.is_multiple_of(128) {
+                report_progress("read", processed as u64, total_docs as u64);
+            }
         }
-        if let Err(payload) = handle.join() {
-            std::panic::resume_unwind(payload);
-        }
-        if next_expected as usize != total_docs {
-            return Err(SeekError::Other(format!(
-                "build aggregation stopped early: {next_expected} of {total_docs} documents processed"
-            )));
-        }
-        Ok(())
-    })?;
+    }
+    if processed as usize != total_docs {
+        return Err(SeekError::Other(format!(
+            "build aggregation stopped early: {processed} of {total_docs} documents processed"
+        )));
+    }
 
     report_progress("read", total_docs as u64, total_docs as u64);
 

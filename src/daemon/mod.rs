@@ -89,8 +89,7 @@ pub fn notify_reload(paths: &AppPaths) {
 
 // ── daemon start ────────────────────────────────────────────────────────────
 
-fn open_daemon_lock(paths: &AppPaths) -> Result<File> {
-    let path = paths.daemon_lock_path();
+fn open_daemon_lock(path: &Path) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -98,8 +97,8 @@ fn open_daemon_lock(paths: &AppPaths) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(&path).map_err(|source| SeekError::Io {
-        path: path.clone(),
+    let file = options.open(path).map_err(|source| SeekError::Io {
+        path: path.to_path_buf(),
         source,
     })?;
     #[cfg(unix)]
@@ -191,17 +190,45 @@ fn print_log_tail(path: &Path, max_lines: usize) {
     }
 }
 
+/// Serialize concurrent `daemon start` invocations: held from the liveness
+/// check through stale-file cleanup, spawning and the readiness wait so two
+/// starts can never both decide "not running" and unlink each other's socket.
+fn acquire_start_lock(paths: &AppPaths) -> Result<File> {
+    let path = paths.daemon_dir().join("daemon.start.lock");
+    let file = open_daemon_lock(&path)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(SeekError::Other(
+                        "timed out waiting for another 'seek daemon start' to finish".to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(SeekError::Io { path, source });
+            }
+        }
+    }
+}
+
 fn daemon_start(paths: &AppPaths) -> Result<i32> {
     paths.ensure_layout()?;
-    let lock_file = open_daemon_lock(paths)?;
+    // Held for the whole function (released on drop/return).
+    let _start_lock = acquire_start_lock(paths)?;
+    let lock_file = open_daemon_lock(&paths.daemon_lock_path())?;
     let acquired = try_lock_daemon(&lock_file)?;
     if !acquired {
         let pid = read_running_pid(paths).unwrap_or(0);
         println!("daemon already running (pid {pid})");
         return Ok(0);
     }
-    // We hold the lock: no live daemon exists. Release it before spawning so
-    // the child can take it, and clean up stale files left by a dead daemon.
+    // We hold the daemon lock (and the start lock): no live daemon exists.
+    // Release the daemon lock before spawning so the child can take it, and
+    // clean up stale files left by a dead daemon.
     drop(lock_file);
     remove_if_exists(&paths.daemon_socket_path());
     remove_if_exists(&paths.daemon_pid_path());

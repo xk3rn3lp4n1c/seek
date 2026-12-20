@@ -490,7 +490,7 @@ fn summary_text(opts: &SearchOptions, summary: &RunSummary) -> String {
         summary.mode.as_str(),
         summary.elapsed.as_secs_f64() * 1000.0
     );
-    if let Freshness::Snapshot(info) = &summary.freshness {
+    if let Freshness::Snapshot(Some(info)) = &summary.freshness {
         line.push_str(&format!(
             " | snapshot: generation {}, age {}s",
             info.generation,
@@ -522,8 +522,8 @@ fn summary_json(opts: &SearchOptions, summary: &RunSummary) -> String {
         })
         .collect();
     let snapshot = match &summary.freshness {
-        Freshness::Live => None,
-        Freshness::Snapshot(info) => Some(JsonSnapshot {
+        Freshness::Live | Freshness::Snapshot(None) => None,
+        Freshness::Snapshot(Some(info)) => Some(JsonSnapshot {
             generation: info.generation,
             built_at_unix_ms: info.built_at_unix_ms,
             age_ms: u64::try_from(info.age.as_millis()).unwrap_or(u64::MAX),

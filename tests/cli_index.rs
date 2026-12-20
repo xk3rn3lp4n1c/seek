@@ -815,3 +815,297 @@ fn management_output_escapes_control_characters_in_paths() {
         stderr(&out)
     );
 }
+
+/// B7/NB11 regression: indexed and auto execution stream events with the same
+/// `--limit`/`--context` semantics as a direct scan (including group
+/// separators and `limit_reached`), and only report `limit_reached` when a
+/// result was actually suppressed.
+#[test]
+fn indexed_limit_context_stream_matches_scan() {
+    let repo = TempRepo::new();
+    let lines = [
+        "before 1",
+        "needle one",
+        "after 1",
+        "gap a",
+        "gap b",
+        "needle two",
+        "after 2",
+        "gap c",
+        "gap d",
+        "gap e",
+        "needle three",
+        "after 3",
+        "gap f",
+        "gap g",
+        "gap h",
+        "needle four",
+        "after 4",
+        "gap i",
+        "gap j",
+        "gap k",
+        "needle five",
+        "after 5",
+    ];
+    repo.write("many.txt", format!("{}\n", lines.join("\n")));
+    repo.write("quiet.txt", "nothing to see\n");
+    backdate_tree(repo.root(), 30);
+    let out = repo.run(&["index", "add", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    let run = |mode: &str, limit: &str, context: &str| -> (Vec<String>, Value) {
+        let out = repo.run(&[
+            "needle",
+            "--mode",
+            mode,
+            "--limit",
+            limit,
+            "--context",
+            context,
+            "--threads",
+            "1",
+            "--json",
+            ".",
+        ]);
+        assert_eq!(code(&out), 0, "mode {mode} stderr: {}", stderr(&out));
+        let records = parse_ndjson(&out.stdout);
+        let summary = summary_of(&records).clone();
+        let out_text = repo.run(&[
+            "needle",
+            "--mode",
+            mode,
+            "--limit",
+            limit,
+            "--context",
+            context,
+            "--threads",
+            "1",
+            ".",
+        ]);
+        assert_eq!(
+            code(&out_text),
+            0,
+            "mode {mode} stderr: {}",
+            stderr(&out_text)
+        );
+        let text = stdout(&out_text);
+        let trimmed = text.trim_end();
+        let mut out_lines: Vec<String> = trimmed.lines().map(str::to_string).collect();
+        out_lines.pop(); // summary line
+        (out_lines, summary)
+    };
+
+    for context in ["0", "1", "2"] {
+        for limit in ["0", "1", "2", "3", "5", "6"] {
+            let (scan_lines, scan_summary) = run("scan", limit, context);
+            let (indexed_lines, indexed_summary) = run("indexed", limit, context);
+            let (auto_lines, auto_summary) = run("auto", limit, context);
+            let label = format!("limit={limit} context={context}");
+            assert_eq!(indexed_lines, scan_lines, "indexed vs scan ({label})");
+            assert_eq!(auto_lines, scan_lines, "auto vs scan ({label})");
+            assert_eq!(
+                scan_summary["results"], indexed_summary["results"],
+                "{label}"
+            );
+            assert_eq!(scan_summary["results"], auto_summary["results"], "{label}");
+
+            let limit_num: u64 = limit.parse().unwrap();
+            let expected_reached = limit_num > 0 && limit_num < 5;
+            for (mode, summary) in [
+                ("scan", &scan_summary),
+                ("indexed", &indexed_summary),
+                ("auto", &auto_summary),
+            ] {
+                assert_eq!(
+                    summary["limit_reached"],
+                    Value::Bool(expected_reached),
+                    "{mode} {label} summary: {summary}"
+                );
+                let results = summary["results"].as_u64().unwrap();
+                let data_records = parse_ndjson(
+                    &repo
+                        .run(&[
+                            "needle",
+                            "--mode",
+                            mode,
+                            "--limit",
+                            limit,
+                            "--context",
+                            context,
+                            "--threads",
+                            "1",
+                            "--json",
+                            ".",
+                        ])
+                        .stdout,
+                )
+                .iter()
+                .filter(|record| matches!(record["type"].as_str(), Some("match" | "context")))
+                .count() as u64;
+                assert!(data_records >= results, "{mode} {label}");
+            }
+        }
+    }
+
+    // Exactly N results with --limit N is not reported as truncated (scan,
+    // indexed and auto, JSON and text stats).
+    for mode in ["scan", "indexed", "auto"] {
+        let (_, summary) = run(mode, "5", "0");
+        assert_eq!(summary["results"], 5, "{mode}");
+        assert_eq!(summary["limit_reached"], false, "{mode}");
+        let (_, summary) = run(mode, "4", "0");
+        assert_eq!(summary["results"], 4, "{mode}");
+        assert_eq!(summary["limit_reached"], true, "{mode}");
+    }
+}
+
+/// B7 regression: a file with hundreds of thousands of matching lines is
+/// streamed through a bounded channel; `--limit 1` emits one match and stops
+/// without buffering every event for the file.
+#[test]
+fn indexed_and_auto_limit_on_many_match_file() {
+    let repo = TempRepo::new();
+    let mut big = String::with_capacity(1_100_000);
+    for _ in 0..270_000 {
+        big.push_str("aaa\n");
+    }
+    repo.write("big.txt", big);
+    repo.write("other.txt", "aaa\n".repeat(2000));
+    repo.write("small.txt", "before\naaa here\nafter\naaa again\n");
+    let out = repo.run(&["index", "add", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    for mode in ["indexed", "auto"] {
+        for limit in ["1", "3"] {
+            let out = repo.run(&[
+                "aaa",
+                "--mode",
+                mode,
+                "--limit",
+                limit,
+                "--threads",
+                "2",
+                "--json",
+                ".",
+            ]);
+            assert_eq!(code(&out), 0, "mode {mode} stderr: {}", stderr(&out));
+            let records = parse_ndjson(&out.stdout);
+            let matches = records_of(&records, "match").len();
+            assert_eq!(matches, limit.parse::<usize>().unwrap(), "mode {mode}");
+            let summary = summary_of(&records);
+            assert_eq!(summary["results"], limit.parse::<u64>().unwrap());
+            assert_eq!(summary["limit_reached"], true, "mode {mode} limit {limit}");
+            assert_eq!(summary["stats"], Value::Null);
+        }
+    }
+
+    // Context lines before the limit-triggering match are kept; trailing
+    // context and further matches are suppressed identically in scan/auto.
+    for mode in ["scan", "indexed", "auto"] {
+        let out = repo.run(&[
+            "aaa",
+            "--mode",
+            mode,
+            "--limit",
+            "2",
+            "--context",
+            "1",
+            "--threads",
+            "1",
+            "--json",
+            ".",
+        ]);
+        assert_eq!(code(&out), 0, "mode {mode} stderr: {}", stderr(&out));
+        let records = parse_ndjson(&out.stdout);
+        assert_eq!(records_of(&records, "match").len(), 2, "mode {mode}");
+        assert_eq!(summary_of(&records)["limit_reached"], true, "mode {mode}");
+    }
+}
+
+/// NB8 regression: entries whose root lock/removal fails stay enrolled (and
+/// are persisted); only successfully removed roots are dropped.
+#[test]
+fn index_remove_and_clear_keep_entries_on_lock_failure() {
+    use seek::config::AppPaths;
+    use seek::storage::lock::RootLock;
+    use std::time::Duration;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let root_a = workspace.path().join("alpha");
+    let root_b = workspace.path().join("beta");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    fs::write(root_a.join("a.txt"), "needle\n").unwrap();
+    fs::write(root_b.join("b.txt"), "needle\n").unwrap();
+    let root_a = root_a.canonicalize().unwrap();
+    let root_b = root_b.canonicalize().unwrap();
+    let id_a_hex = RootId::from_path(&root_a).to_hex();
+    let id_b_hex = RootId::from_path(&root_b).to_hex();
+    let roots_dir = data_dir.path().join("roots");
+
+    for root in [&root_a, &root_b] {
+        let out = run_seek_with(
+            data_dir.path(),
+            &root_a,
+            &["index", "add", &root.to_string_lossy()],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    }
+
+    let paths = AppPaths::from_data_dir(data_dir.path());
+    let id_a = RootId::from_hex(&id_a_hex).unwrap();
+    let held = RootLock::acquire_for(&paths, id_a, &root_a, Duration::from_millis(50)).unwrap();
+
+    // remove: alpha's lock is held → busy failure, beta is removed normally.
+    let out = run_seek_with(
+        data_dir.path(),
+        &root_a,
+        &["index", "remove", &id_a_hex, &id_b_hex, "--yes"],
+        &[],
+    );
+    assert_eq!(code(&out), 2, "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("index busy"), "{}", stderr(&out));
+    assert!(roots_dir.join(&id_a_hex).is_dir(), "locked root dir kept");
+    assert!(!roots_dir.join(&id_b_hex).exists(), "beta removed");
+    let records = parse_ndjson(
+        &run_seek_with(data_dir.path(), &root_a, &["index", "list", "--json"], &[]).stdout,
+    );
+    let listed: Vec<&str> = records[0]["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| root["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![id_a_hex.as_str()],
+        "failed removal kept enrolled"
+    );
+
+    // clear: alpha still locked → stays enrolled, everything removed is gone.
+    let out = run_seek_with(data_dir.path(), &root_a, &["index", "clear", "--yes"], &[]);
+    assert_eq!(code(&out), 2, "stdout: {}", stdout(&out));
+    assert!(stdout(&out).contains("Cleared 0"), "{}", stdout(&out));
+    assert!(roots_dir.join(&id_a_hex).is_dir());
+    let records = parse_ndjson(
+        &run_seek_with(data_dir.path(), &root_a, &["index", "list", "--json"], &[]).stdout,
+    );
+    assert_eq!(
+        records[0]["roots"].as_array().unwrap().len(),
+        1,
+        "locked root must stay enrolled"
+    );
+
+    // After release, clear succeeds and empties the registry.
+    drop(held);
+    let out = run_seek_with(data_dir.path(), &root_a, &["index", "clear", "--yes"], &[]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("Cleared 1"), "{}", stdout(&out));
+    assert!(!roots_dir.join(&id_a_hex).exists());
+    let records = parse_ndjson(
+        &run_seek_with(data_dir.path(), &root_a, &["index", "list", "--json"], &[]).stdout,
+    );
+    assert!(records[0]["roots"].as_array().unwrap().is_empty());
+}

@@ -358,10 +358,12 @@ pub fn search_content(
     let mut match_idx = 0usize;
 
     if context == 0 {
-        while let Some((line, next)) = next_line(content, offset) {
+        while match_idx < matches.len()
+            && let Some((line, next)) = next_line(content, offset)
+        {
             offset = next;
             line_no += 1;
-            if match_idx < matches.len() && matches[match_idx].0 == line_no {
+            if matches[match_idx].0 == line_no {
                 let ranges = &matches[match_idx].1;
                 let col = ranges[0].0 as u64 + 1;
                 emitted_matches += 1;
@@ -479,7 +481,10 @@ fn count_lines(content: &[u8]) -> u64 {
 /// Shared result-slot budget for `--limit` (also used by indexed verification).
 ///
 /// `limit == 0` means unlimited. Workers reserve a slot before emitting a result
-/// event; taking the last slot marks the limit as reached so other workers stop.
+/// event; once every slot is taken (`is_full`) no further result events may be
+/// emitted. `reached` (reported as `limit_reached`) becomes true only when a
+/// further result actually arrives while the budget is full, i.e. when at least
+/// one result was suppressed by the limit.
 #[derive(Debug)]
 pub struct LimitState {
     limit: u64,
@@ -498,7 +503,8 @@ impl LimitState {
         }
     }
 
-    /// Reserve a result slot. Returns `false` when the limit has been reached.
+    /// Reserve a result slot. Returns `false` when the limit is already full
+    /// (which marks `limit_reached`, because a result is being suppressed).
     pub fn try_reserve(&self) -> bool {
         if self.limit == 0 {
             self.reserved.fetch_add(1, Ordering::Relaxed);
@@ -516,18 +522,20 @@ impl LimitState {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    if current + 1 >= self.limit {
-                        self.limit_reached.store(true, Ordering::Release);
-                    }
-                    return true;
-                }
+                Ok(_) => return true,
                 Err(actual) => current = actual,
             }
         }
     }
 
-    /// True once the configured result limit was hit.
+    /// True when every result slot has been reserved (no further results may
+    /// be emitted). Does not imply `reached`: exactly N results with `--limit N`
+    /// never observed an (N+1)th result.
+    pub fn is_full(&self) -> bool {
+        self.limit > 0 && self.reserved.load(Ordering::Acquire) >= self.limit
+    }
+
+    /// True once a result was suppressed because the configured limit was full.
     pub fn reached(&self) -> bool {
         self.limit_reached.load(Ordering::Acquire)
     }
@@ -945,9 +953,20 @@ fn process_file_name(ctx: &WorkerCtx<'_>, entry: &DirEntry) -> WalkState {
 }
 
 /// Deliver an event that does not consume a result slot (context, group marker).
+///
+/// Once the limit budget is full these events are dropped so output stops
+/// cleanly at the last allowed match; scanning continues only so that a further
+/// match can mark `limit_reached`.
 fn send_plain(ctx: &WorkerCtx<'_>, event: SearchEvent) -> ControlFlow<()> {
+    let limit = ctx.job.limit;
+    if limit.is_cancelled() {
+        return ControlFlow::Break(());
+    }
+    if limit.is_full() {
+        return ControlFlow::Continue(());
+    }
     if ctx.tx.send(event).is_err() {
-        ctx.job.limit.stop();
+        limit.stop();
         ControlFlow::Break(())
     } else {
         ControlFlow::Continue(())
@@ -956,10 +975,11 @@ fn send_plain(ctx: &WorkerCtx<'_>, event: SearchEvent) -> ControlFlow<()> {
 
 /// Reserve a result slot and deliver a result event.
 ///
-/// Returns `Break` when the limit was hit or the sink stopped accepting events.
+/// Returns `Break` when the limit is full (a further result is suppressed and
+/// `limit_reached` becomes true) or the sink stopped accepting events.
 fn emit_result(ctx: &WorkerCtx<'_>, event: SearchEvent) -> ControlFlow<()> {
     let limit = ctx.job.limit;
-    if limit.reached() || limit.is_cancelled() {
+    if limit.is_cancelled() {
         return ControlFlow::Break(());
     }
     if !limit.try_reserve() {
@@ -969,11 +989,7 @@ fn emit_result(ctx: &WorkerCtx<'_>, event: SearchEvent) -> ControlFlow<()> {
         limit.stop();
         return ControlFlow::Break(());
     }
-    if limit.reached() {
-        ControlFlow::Break(())
-    } else {
-        ControlFlow::Continue(())
-    }
+    ControlFlow::Continue(())
 }
 
 fn record_skip(atomics: &ScanAtomics, reason: &SkipReason) {
@@ -1202,7 +1218,13 @@ mod tests {
         let state = LimitState::new(2);
         assert!(state.try_reserve());
         assert!(!state.reached());
+        assert!(!state.is_full());
         assert!(state.try_reserve());
+        // Exactly `limit` results: the budget is full but nothing was suppressed.
+        assert!(state.is_full());
+        assert!(!state.reached());
+        // A further result is suppressed and marks the limit as reached.
+        assert!(!state.try_reserve());
         assert!(state.reached());
         assert!(!state.try_reserve());
         assert_eq!(state.reserved(), 2);
@@ -1211,5 +1233,6 @@ mod tests {
             assert!(unlimited.try_reserve());
         }
         assert!(!unlimited.reached());
+        assert!(!unlimited.is_full());
     }
 }

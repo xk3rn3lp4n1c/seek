@@ -51,7 +51,15 @@ pub enum AppEvent {
     Resize,
     Tick,
     SearchUpdate(Update),
-    Preview(PreviewState),
+    Preview(PreviewResult),
+}
+
+/// A preview result tagged with the `PreviewRequest.seq` it answers; stale
+/// results (older than the latest request) are dropped by the state machine.
+#[derive(Debug)]
+pub struct PreviewResult {
+    pub seq: u64,
+    pub state: PreviewState,
 }
 
 /// Updates produced by the search worker.
@@ -599,9 +607,12 @@ impl App {
             AppEvent::Resize => {}
             AppEvent::Tick => self.on_tick(&mut cmds),
             AppEvent::SearchUpdate(update) => self.on_update(update),
-            AppEvent::Preview(state) => {
-                if self.preview_accepting && self.preview_visible() {
-                    self.preview = state;
+            AppEvent::Preview(result) => {
+                if self.preview_accepting
+                    && self.preview_visible()
+                    && result.seq == self.preview_seq
+                {
+                    self.preview = result.state;
                 }
             }
         }

@@ -147,34 +147,61 @@ impl FilesTable {
             )));
         }
 
-        let total_paths = doc_count as u64 + dir_count as u64;
-        let index_entries = total_paths + 1;
+        let total_paths = u64::from(doc_count)
+            .checked_add(u64::from(dir_count))
+            .ok_or_else(|| corrupt("path count overflow".to_string()))?;
+        let index_entries = total_paths
+            .checked_add(1)
+            .ok_or_else(|| corrupt("path index count overflow".to_string()))?;
         let index_bytes = index_entries
             .checked_mul(4)
             .ok_or_else(|| corrupt("path index size overflow".to_string()))?;
         if path_index_off < path_blob_off {
             return Err(corrupt("path index overlaps header".to_string()));
         }
-        if meta_off != path_index_off + index_bytes {
+        // Every region must fit in the file before any allocation or slicing.
+        let file_len = bytes.len() as u64;
+        if index_entries > file_len / 4 {
             return Err(corrupt(format!(
-                "meta offset {meta_off} does not follow path index ({} + {index_bytes})",
-                path_index_off
+                "path index needs {index_entries} entries, file has only {file_len} bytes"
             )));
         }
-        let meta_bytes = (doc_count as u64)
+        let expected_meta_off = path_index_off
+            .checked_add(index_bytes)
+            .ok_or_else(|| corrupt("meta offset overflow".to_string()))?;
+        if meta_off != expected_meta_off {
+            return Err(corrupt(format!(
+                "meta offset {meta_off} does not follow path index ({path_index_off} + {index_bytes})"
+            )));
+        }
+        let meta_bytes = u64::from(doc_count)
             .checked_mul(DOC_META_LEN as u64)
             .ok_or_else(|| corrupt("doc meta size overflow".to_string()))?;
-        if total_len != meta_off + meta_bytes {
+        let expected_total = meta_off
+            .checked_add(meta_bytes)
+            .ok_or_else(|| corrupt("total length overflow".to_string()))?;
+        if total_len != expected_total {
             return Err(corrupt(format!(
-                "total length {total_len} does not match header layout ({} + {meta_bytes})",
-                meta_off
+                "total length {total_len} does not match header layout ({meta_off} + {meta_bytes})"
             )));
         }
-        let path_index_off = path_index_off as usize;
-        let meta_off = meta_off as usize;
-        let blob_len = path_index_off - FILES_HEADER_LEN;
+        if meta_off > total_len || index_bytes > total_len {
+            return Err(corrupt(
+                "header offsets exceed total file length".to_string(),
+            ));
+        }
+        let path_index_off = usize::try_from(path_index_off)
+            .map_err(|_| corrupt("path index offset exceeds addressable memory".to_string()))?;
+        let meta_off = usize::try_from(meta_off)
+            .map_err(|_| corrupt("meta offset exceeds addressable memory".to_string()))?;
+        let blob_len = path_index_off
+            .checked_sub(FILES_HEADER_LEN)
+            .ok_or_else(|| corrupt("path index overlaps header".to_string()))?;
+        if meta_off > bytes.len() {
+            return Err(corrupt("meta offset is past end of file".to_string()));
+        }
 
-        let mut offsets = Vec::with_capacity(index_entries as usize);
+        let mut offsets: Vec<u32> = Vec::with_capacity(index_entries as usize);
         for i in 0..index_entries as usize {
             let at = path_index_off + i * 4;
             offsets.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
@@ -863,5 +890,64 @@ mod tests {
         assert!(FilesTable::write(&path, &absolute, &[]).is_err());
         let dup = vec![doc("a", 1, 1, false), doc("a", 1, 1, false)];
         assert!(FilesTable::write(&path, &dup, &[]).is_err());
+    }
+
+    #[test]
+    fn crafted_headers_are_rejected_without_panic_or_oom() {
+        fn header(
+            doc_count: u32,
+            dir_count: u32,
+            path_blob_off: u64,
+            path_index_off: u64,
+            meta_off: u64,
+            total_len: u64,
+        ) -> Vec<u8> {
+            let mut bytes = vec![0u8; FILES_HEADER_LEN];
+            bytes[0..8].copy_from_slice(FILES_MAGIC);
+            bytes[8..12].copy_from_slice(&FILES_VERSION.to_le_bytes());
+            bytes[12..16].copy_from_slice(&doc_count.to_le_bytes());
+            bytes[16..20].copy_from_slice(&dir_count.to_le_bytes());
+            bytes[24..32].copy_from_slice(&path_blob_off.to_le_bytes());
+            bytes[32..40].copy_from_slice(&path_index_off.to_le_bytes());
+            bytes[40..48].copy_from_slice(&meta_off.to_le_bytes());
+            bytes[48..56].copy_from_slice(&total_len.to_le_bytes());
+            bytes
+        }
+        let cases = [
+            // Original repro: path_index_off = 2^64 - 4, meta_off = 64.
+            header(0, 16, 64, u64::MAX - 4, 64, 64),
+            // Saturating offsets.
+            header(0, 16, 64, u64::MAX, u64::MAX, 64),
+            header(0, 16, 64, u64::MAX - 3, 64, 64),
+            header(0, 16, 64, 64, u64::MAX, 64),
+            // Huge doc/dir counts with a tiny file.
+            header(u32::MAX, u32::MAX, 64, 64, 64, 64),
+            header(64, 64, 64, 64, 64, 64),
+            header(1000, 0, 64, 64, 64, 64),
+            // Offsets out of order.
+            header(0, 0, 64, 0, 0, 64),
+            header(1, 0, 64, 76, 68, 92),
+            header(1, 0, 32, 64, 68, 92),
+            // Length mismatches.
+            header(0, 0, 64, 68, 68, u64::MAX),
+            header(0, 0, 64, 68, 68, 67),
+        ];
+        for bytes in cases {
+            let err = FilesTable::from_bytes(&bytes).unwrap_err();
+            assert!(
+                matches!(err, SeekError::IndexCorrupt(_)),
+                "expected IndexCorrupt, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            FilesTable::from_bytes(&[0u8; 8]).unwrap_err(),
+            SeekError::IndexCorrupt(_)
+        ));
+        // A valid empty table still loads.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("files.bin");
+        FilesTable::write(&path, &[], &[]).unwrap();
+        let table = FilesTable::load(&path).unwrap();
+        assert_eq!(table.doc_count(), 0);
     }
 }

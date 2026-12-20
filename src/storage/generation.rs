@@ -285,10 +285,13 @@ pub fn read_current(root_dir: &Path) -> Option<u64> {
 }
 
 /// Next generation number: `max(current, highest existing gen-*) + 1`.
+///
+/// An unparseable or missing `current` pointer is treated as 0 so a writer
+/// (which holds the root lock) can always rebuild over a corrupt pointer
+/// (architecture §5.4). Readers still report the corruption via
+/// [`Generation::open_current`].
 pub fn next_generation(root_dir: &Path) -> Result<u64> {
-    let mut max_gen = read_current_lenient(root_dir)
-        .map_err(SeekError::IndexCorrupt)?
-        .unwrap_or(0);
+    let mut max_gen = read_current_lenient(root_dir).ok().flatten().unwrap_or(0);
     if let Ok(entries) = fs::read_dir(root_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
@@ -578,6 +581,32 @@ mod tests {
             Generation::open_current(&root_dir, root_id).unwrap(),
             OpenOutcome::Missing
         ));
+    }
+
+    #[test]
+    fn next_generation_treats_corrupt_or_missing_current_as_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("root");
+        let root_id = RootId([3u8; 8]);
+        fs::create_dir_all(&root_dir).unwrap();
+        // No current and no gen dirs.
+        assert_eq!(next_generation(&root_dir).unwrap(), 1);
+        write_generation(&root_dir, root_id, 1, 1_000_000_000);
+        write_generation(&root_dir, root_id, 2, 2_000_000_000);
+        // Corrupt pointer: readers still report corruption, writers take the
+        // max existing generation + 1.
+        fs::write(root_dir.join(CURRENT_FILE), b"not-a-generation\n").unwrap();
+        assert!(matches!(
+            Generation::open_current(&root_dir, root_id).unwrap(),
+            OpenOutcome::Corrupt(_)
+        ));
+        assert_eq!(next_generation(&root_dir).unwrap(), 3);
+        // Empty pointer file behaves the same.
+        fs::write(root_dir.join(CURRENT_FILE), b"").unwrap();
+        assert_eq!(next_generation(&root_dir).unwrap(), 3);
+        // Missing pointer behaves the same.
+        fs::remove_file(root_dir.join(CURRENT_FILE)).unwrap();
+        assert_eq!(next_generation(&root_dir).unwrap(), 3);
     }
 
     #[test]

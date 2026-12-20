@@ -1827,6 +1827,7 @@ dependencies = [
  "ratatui",
  "rayon",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "tempfile",

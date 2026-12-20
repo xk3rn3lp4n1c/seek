@@ -92,12 +92,22 @@ impl TerminalGuard {
     }
 
     /// Re-enter raw mode + alternate screen after a suspension (editor).
+    ///
+    /// The guard is marked active before touching the terminal and restored on
+    /// any failure, so a partial reactivation never leaves the guard inactive
+    /// while the terminal is (partly) in raw mode / on the alternate screen.
     pub fn reactivate(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
         self.active = true;
-        terminal.clear()?;
-        Ok(())
+        let result = (|| -> io::Result<()> {
+            enable_raw_mode()?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+            terminal.clear()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.restore();
+        }
+        result
     }
 }
 
@@ -173,10 +183,17 @@ impl Runtime {
                     }
                     let status = editor::run_editor(&abs, line, col);
                     if let Err(err) = self.guard.reactivate(&mut self.terminal) {
-                        self.app
-                            .set_error(format!("failed to restore terminal: {err}"));
+                        // The guard already restored what it could; abort the
+                        // TUI instead of drawing into a non-raw terminal.
+                        let message = format!("failed to restore terminal: {err}");
+                        self.app.set_error(message.clone());
+                        eprintln!("error: {}", crate::output::escape_text(&message));
+                        self.quit = true;
                     }
                     self.suspended = false;
+                    if self.quit {
+                        return;
+                    }
                     if let Err(err) = status {
                         self.app
                             .set_error(format!("failed to launch editor: {err}"));
@@ -209,8 +226,8 @@ impl Runtime {
             if self.quit {
                 break;
             }
-            while let Some(state) = self.preview.try_recv() {
-                self.dispatch(AppEvent::Preview(state));
+            while let Some(result) = self.preview.try_recv() {
+                self.dispatch(AppEvent::Preview(result));
                 if self.quit {
                     break;
                 }

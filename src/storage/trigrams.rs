@@ -321,7 +321,9 @@ impl TrigramIndexReader {
         }
         let offs_end = offs_off
             .checked_add(
-                (entry_count + 1)
+                entry_count
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("entry count overflow".into()))?
                     .checked_mul(8)
                     .ok_or_else(|| corrupt("offset table overflow".into()))?,
             )
@@ -882,5 +884,42 @@ mod tests {
         }));
         assert!(result.is_err());
         let _ = path;
+    }
+
+    #[test]
+    fn crafted_headers_are_rejected_without_panic_or_oom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trigrams.bin");
+        let cases = [
+            // Overflowing entry count (formerly panicked at entry_count + 1).
+            (u64::MAX, 0, KEYS_OFF, KEYS_OFF, KEYS_OFF),
+            (u64::MAX, u64::MAX, KEYS_OFF, u64::MAX, u64::MAX),
+            // keys region overflow.
+            (1u64 << 62, 0, KEYS_OFF, KEYS_OFF + 4, KEYS_OFF),
+            // Offsets not matching the computed layout.
+            (1, 0, KEYS_OFF, KEYS_OFF + 4, KEYS_OFF),
+            (1, 0, KEYS_OFF, KEYS_OFF, 0),
+            // Postings offset past end of the 64-byte file.
+            (0, 0, KEYS_OFF, KEYS_OFF, 1 << 32),
+        ];
+        for (entry_count, posting_count, keys_off, offs_off, postings_off) in cases {
+            let mut bytes = vec![0u8; TRIGRAMS_HEADER_LEN];
+            bytes[0..8].copy_from_slice(TRIGRAMS_MAGIC);
+            bytes[8..12].copy_from_slice(&TRIGRAMS_VERSION.to_le_bytes());
+            bytes[16..24].copy_from_slice(&entry_count.to_le_bytes());
+            bytes[24..32].copy_from_slice(&posting_count.to_le_bytes());
+            bytes[32..40].copy_from_slice(&DIRECTORY_OFF.to_le_bytes());
+            bytes[40..48].copy_from_slice(&keys_off.to_le_bytes());
+            bytes[48..56].copy_from_slice(&offs_off.to_le_bytes());
+            bytes[56..64].copy_from_slice(&postings_off.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            match TrigramIndexReader::open(&path, None) {
+                Err(err) => assert!(
+                    matches!(err, SeekError::IndexCorrupt(_)),
+                    "expected IndexCorrupt, got {err:?}"
+                ),
+                Ok(_) => panic!("crafted header must be rejected"),
+            }
+        }
     }
 }

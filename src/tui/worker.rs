@@ -26,7 +26,7 @@ use crate::output::{escape_display, format_context_line, format_snippet};
 use crate::scanner::BINARY_PROBE_LEN;
 use crate::search::{Engine, EventSink, SearchEvent, SearchOptions};
 
-use super::app::{PreviewState, Update, expand_tabs_with_ranges};
+use super::app::{PreviewResult, PreviewState, Update, expand_tabs_with_ranges};
 
 /// Maximum number of result rows the TUI requests from the engine.
 pub const TUI_RESULT_CAP: usize = super::app::TUI_RESULT_CAP;
@@ -206,14 +206,14 @@ pub struct PreviewRequest {
 /// Handle to the long-lived preview loader thread.
 pub struct PreviewWorker {
     req_tx: Sender<PreviewRequest>,
-    result_rx: Receiver<PreviewState>,
+    result_rx: Receiver<PreviewResult>,
 }
 
 impl PreviewWorker {
     /// Start the preview thread.
     pub fn spawn() -> Self {
         let (req_tx, req_rx) = unbounded::<PreviewRequest>();
-        let (result_tx, result_rx) = unbounded::<PreviewState>();
+        let (result_tx, result_rx) = unbounded::<PreviewResult>();
         let _ = thread::Builder::new()
             .name("seek-tui-preview".to_string())
             .spawn(move || preview_loop(req_rx, result_tx));
@@ -231,17 +231,17 @@ impl PreviewWorker {
     }
 
     /// Non-blocking read of the next preview result.
-    pub fn try_recv(&self) -> Option<PreviewState> {
+    pub fn try_recv(&self) -> Option<PreviewResult> {
         self.result_rx.try_recv().ok()
     }
 
     /// Receive the next preview result, waiting up to `timeout` (used by tests).
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<PreviewState> {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<PreviewResult> {
         self.result_rx.recv_timeout(timeout).ok()
     }
 }
 
-fn preview_loop(req_rx: Receiver<PreviewRequest>, result_tx: Sender<PreviewState>) {
+fn preview_loop(req_rx: Receiver<PreviewRequest>, result_tx: Sender<PreviewResult>) {
     while let Ok(mut request) = req_rx.recv() {
         loop {
             // Coalesce queued requests: only the latest one matters.
@@ -255,7 +255,10 @@ fn preview_loop(req_rx: Receiver<PreviewRequest>, result_tx: Sender<PreviewState
                     request = newer;
                 }
                 Err(_) => {
-                    let _ = result_tx.send(state);
+                    let _ = result_tx.send(PreviewResult {
+                        seq: request.seq,
+                        state,
+                    });
                     break;
                 }
             }

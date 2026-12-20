@@ -838,7 +838,20 @@ mod imp {
                         match self.apply_reconcile_diff(i, &generation, &diff) {
                             Ok(()) => {
                                 self.roots[i].dirty = true;
-                                let _ = self.publish_root(i, now);
+                                if let Err(err) = self.publish_root(i, now) {
+                                    // Busy root lock: keep `dirty` and the
+                                    // publish retry deadline, and transition out
+                                    // of Building so `run_due_timers` retries
+                                    // (other errors already moved to Error).
+                                    if matches!(self.roots[i].phase, RootPhase::Building) {
+                                        self.roots[i].phase = RootPhase::Watching;
+                                    }
+                                    tracing::warn!(
+                                        root = %self.roots[i].root.path,
+                                        error = %err.message,
+                                        "startup publish deferred"
+                                    );
+                                }
                             }
                             Err(message) => self.set_error(i, message, now),
                         }

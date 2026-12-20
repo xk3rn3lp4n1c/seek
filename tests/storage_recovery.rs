@@ -452,3 +452,99 @@ fn concurrent_rebuilds_serialize_on_the_root_lock() {
     );
     assert_eq!(records_of(&records, "match").len(), 30);
 }
+
+/// Build a 64-byte `files.bin` header with the given fields (no body).
+fn crafted_files_header(
+    doc_count: u32,
+    dir_count: u32,
+    path_blob_off: u64,
+    path_index_off: u64,
+    meta_off: u64,
+    total_len: u64,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; 64];
+    bytes[0..8].copy_from_slice(b"SEEKFIL1");
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&doc_count.to_le_bytes());
+    bytes[16..20].copy_from_slice(&dir_count.to_le_bytes());
+    bytes[24..32].copy_from_slice(&path_blob_off.to_le_bytes());
+    bytes[32..40].copy_from_slice(&path_index_off.to_le_bytes());
+    bytes[40..48].copy_from_slice(&meta_off.to_le_bytes());
+    bytes[48..56].copy_from_slice(&total_len.to_le_bytes());
+    bytes
+}
+
+/// B4 regression: malformed `files.bin` headers (overflowing offsets, huge
+/// counts, unordered regions) are reported as corrupt without panicking/OOM,
+/// and `auto` / `index status` degrade cleanly.
+#[test]
+fn malformed_files_header_is_corrupt_not_a_crash() {
+    let cases = [
+        // Original repro: doc_count=0, dir_count=16, path_index_off = 2^64-4.
+        crafted_files_header(0, 16, 64, u64::MAX - 4, 64, 64),
+        crafted_files_header(0, 16, 64, u64::MAX, u64::MAX, 64),
+        // Huge doc/dir counts with a tiny file.
+        crafted_files_header(u32::MAX, u32::MAX, 64, 64, 64, 64),
+        crafted_files_header(64, 64, 64, 64, 64, 64),
+        // Offsets out of order.
+        crafted_files_header(0, 0, 64, 0, 0, 64),
+        crafted_files_header(1, 0, 64, 76, 68, 92),
+    ];
+    for bytes in cases {
+        let repo = fresh_indexed_repo();
+        let id = root_id(&repo);
+        let generation_dir = gen_dir(&repo, &id, 1);
+        let files_path = generation_dir.join("files.bin");
+        fs::write(&files_path, &bytes).unwrap();
+        let meta_path = generation_dir.join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta["files_bytes"] = serde_json::json!(bytes.len() as u64);
+        meta["doc_count"] = serde_json::json!(0);
+        meta["dir_count"] = serde_json::json!(0);
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        assert_indexed_errors_and_auto_falls_back(&repo, &["corrupt"], true);
+        let out = repo.run(&["index", "status"]);
+        assert_eq!(code(&out), 1, "status stdout: {}", stdout(&out));
+        assert!(
+            stdout(&out).contains("state:      corrupt"),
+            "{}",
+            stdout(&out)
+        );
+    }
+}
+
+/// B6 regression: `index rebuild` recovers from an unparseable `current`
+/// pointer and writes `max_existing + 1`; readers still report corruption
+/// until then.
+#[test]
+fn index_rebuild_recovers_corrupt_current_pointer() {
+    let repo = fresh_indexed_repo();
+    let id = root_id(&repo);
+    let root_dir = repo.data_dir().join("roots").join(&id);
+    fs::write(root_dir.join("current"), b"not-a-generation\n").unwrap();
+
+    // Strict search errors; auto falls back to a live scan.
+    assert_indexed_errors_and_auto_falls_back(&repo, &["corrupt", "current pointer"], true);
+
+    // Rebuild succeeds over the corrupt pointer → generation 2.
+    let out = repo.run(&["index", "rebuild", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(current_gen(&repo, &id), 2);
+    let out = repo.run(&["needle", "--mode", "indexed", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(records_of(&parse_ndjson(&out.stdout), "match").len(), 1);
+
+    // A second corrupt pointer (empty file) recovers to max existing + 1 = 3.
+    fs::write(root_dir.join("current"), b"").unwrap();
+    let out = repo.run(&["index", "rebuild", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(current_gen(&repo, &id), 3);
+
+    // Missing pointer recovers to max existing + 1 = 4.
+    fs::remove_file(root_dir.join("current")).unwrap();
+    let out = repo.run(&["index", "rebuild", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(current_gen(&repo, &id), 4);
+}

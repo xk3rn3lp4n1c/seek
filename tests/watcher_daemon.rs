@@ -1210,3 +1210,146 @@ fn daemon_start_tightens_loose_daemon_lock_permissions() {
     );
     drop(guard);
 }
+
+/// B5 regression: when the startup reconcile has changes to publish but the
+/// root writer lock is held, the daemon must not stay stuck in `building`; it
+/// moves to `watching` with the pending publish and retries until the lock is
+/// released, after which generation advances and `flush` succeeds.
+#[test]
+fn daemon_startup_publish_busy_retries_after_root_lock_release() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle alpha\n");
+    backdate_tree(repo.root(), 30);
+    assert_eq!(code(&repo.run(&["index", "add", "."])), 0);
+    let id_hex = root_id(&repo);
+    let id = RootId::from_hex(&id_hex).unwrap();
+    // A new file created after the build makes startup reconcile dirty.
+    repo.write("b.txt", "needle beta\n");
+    backdate_tree(repo.root(), 3);
+
+    let paths = AppPaths::from_data_dir(repo.data_dir());
+    let held = RootLock::acquire_for(&paths, id, repo.root(), Duration::from_millis(50)).unwrap();
+    let guard = start_daemon(&repo, &[]);
+
+    // The publish is blocked by the lock but the root must leave `building`.
+    wait_root_state(&repo, &id_hex, "watching");
+    wait_for_condition(
+        Duration::from_secs(5),
+        "pending startup publish visible while lock held",
+        || {
+            client(&repo).status().ok().is_some_and(|payload| {
+                payload.roots.iter().any(|root| {
+                    root.root_id == id_hex && root.generation == Some(1) && root.pending >= 1
+                })
+            })
+        },
+    );
+    // Flush reports busy rather than an internal `building` error.
+    let err = client(&repo)
+        .flush(Some(&id_hex))
+        .expect_err("flush must not publish while the root lock is held");
+    assert!(
+        format!("{err:?}").to_lowercase().contains("busy")
+            || err.to_string().to_lowercase().contains("busy"),
+        "unexpected flush error: {err:?}"
+    );
+
+    // Release the lock: the retry timer publishes generation 2 without any
+    // explicit flush, and a later flush succeeds.
+    drop(held);
+    wait_for_condition(
+        Duration::from_secs(10),
+        "daemon retry publishes generation 2 after lock release",
+        || current_generation(&repo, &id_hex).is_some_and(|generation| generation >= 2),
+    );
+    wait_root_state(&repo, &id_hex, "watching");
+    let result = client(&repo)
+        .flush(Some(&id_hex))
+        .expect("flush succeeds after the lock is released");
+    assert_eq!(result.generation, Some(2));
+    let (found, _) = indexed_search(&repo, "needle");
+    assert!(
+        found.iter().any(|path| path.ends_with("b.txt")),
+        "new file missing from published index: {found:?}"
+    );
+    let status = repo.run(&["daemon", "status"]);
+    assert_eq!(code(&status), 0, "stderr: {}", stderr(&status));
+    assert!(
+        !stdout(&status).contains("building"),
+        "daemon stuck building: {}",
+        stdout(&status)
+    );
+    drop(guard);
+}
+
+/// NB7 regression: concurrent `daemon start` invocations are serialized by the
+/// start lock; exactly one starts the daemon and the others report the live
+/// daemon instead of unlinking its socket/pid/state files.
+#[test]
+fn concurrent_daemon_starts_spawn_a_single_live_daemon() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle alpha\n");
+    let workers = 4usize;
+    let barrier = std::sync::Barrier::new(workers);
+    let outputs: Vec<std::process::Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let barrier = &barrier;
+                let repo = &repo;
+                scope.spawn(move || {
+                    barrier.wait();
+                    repo.run_env(
+                        repo.root(),
+                        &["daemon", "start"],
+                        &[("SEEK_DAEMON_IDLE_SECS", "120")],
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut started_pid = None;
+    let mut started = 0usize;
+    let mut already = 0usize;
+    for out in &outputs {
+        assert_eq!(
+            code(out),
+            0,
+            "daemon start failed: stdout={:?} stderr={:?}",
+            stdout(out),
+            stderr(out)
+        );
+        let text = stdout(out);
+        if text.starts_with("daemon started (pid ") {
+            started += 1;
+            started_pid = Some(parse_started_pid(&text));
+        } else if text.starts_with("daemon already running (pid ") {
+            already += 1;
+        } else {
+            panic!("unexpected start output: {text:?}");
+        }
+    }
+    assert_eq!(started, 1, "exactly one start should spawn: {outputs:?}");
+    assert_eq!(already, workers - 1);
+    let pid = started_pid.expect("started pid");
+    let mut guard = DaemonGuard {
+        data_dir: repo.data_dir().to_path_buf(),
+        pid: Some(pid),
+    };
+    assert!(pid_alive(pid), "spawned daemon is not alive");
+    // The live daemon serves status and its pid file still points at it.
+    let payload = client(&repo).status().expect("daemon status after race");
+    assert_eq!(payload.pid, pid);
+    let pid_file = AppPaths::from_data_dir(repo.data_dir()).daemon_pid_path();
+    assert_eq!(
+        fs::read_to_string(&pid_file)
+            .expect("pid file")
+            .trim()
+            .parse::<u32>()
+            .unwrap(),
+        pid
+    );
+    let out = repo.run(&["daemon", "stop"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    guard.disarm();
+}

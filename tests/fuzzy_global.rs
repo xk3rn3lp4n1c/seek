@@ -792,3 +792,57 @@ fn fuzzy_json_positions_index_into_escaped_path() {
     // The first match position is after the 5-char `a\x1B` prefix (raw index 2).
     assert_eq!(positions[0], 5, "positions: {positions:?}");
 }
+
+/// NB9 regression: multi-root strict-indexed runs on different generations do
+/// not report a single global snapshot record; freshness stays `snapshot`,
+/// `snapshot` is null and the text summary omits the snapshot segment while
+/// per-root generation data remains in `roots[]`.
+#[test]
+fn global_indexed_multi_root_differing_generations_omits_global_snapshot() {
+    let ws = workspace();
+    ws.add_both();
+    let out = ws.run(&["index", "rebuild", ws.root_b.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    let records = parse_ndjson(
+        &ws.run(&["--global", "--mode", "indexed", "COMMON", "--json"])
+            .stdout,
+    );
+    let summary = summary_of(&records);
+    assert_eq!(summary["mode"], "indexed");
+    assert_eq!(summary["freshness"], "snapshot");
+    assert!(
+        summary["snapshot"].is_null(),
+        "differing generations must not report one global snapshot: {summary}"
+    );
+    let roots = summary["roots"].as_array().unwrap();
+    let mut generations: Vec<u64> = roots
+        .iter()
+        .map(|root| root["generation"].as_u64().unwrap())
+        .collect();
+    generations.sort_unstable();
+    assert_eq!(generations, vec![1, 2], "{summary}");
+
+    // Same generation on every root still reports the snapshot record.
+    let out = ws.run(&["index", "rebuild", ws.root_a.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let records = parse_ndjson(
+        &ws.run(&["--global", "--mode", "indexed", "COMMON", "--json"])
+            .stdout,
+    );
+    let summary = summary_of(&records);
+    assert_eq!(summary["freshness"], "snapshot");
+    assert_eq!(summary["snapshot"]["generation"], 2, "{summary}");
+
+    // Text summary omits the snapshot segment when generations differ.
+    let out = ws.run(&["index", "rebuild", ws.root_b.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let text = stdout(&ws.run(&["--global", "--mode", "indexed", "COMMON"]));
+    let summary_line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap();
+    assert!(summary_line.contains(" | indexed | "), "{summary_line}");
+    assert!(!summary_line.contains("snapshot:"), "{summary_line}");
+}
