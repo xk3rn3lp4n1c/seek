@@ -32,7 +32,12 @@ use std::time::{Duration, Instant};
 use crate::cli::DaemonAction;
 use crate::config::AppPaths;
 use crate::error::{Result, SeekError};
+use crate::output::{escape_display, escape_path, escape_text};
 use crate::search::DaemonFreshness;
+
+/// Maximum bytes read from the end of `daemon.log` when reporting a failed
+/// `daemon start` (bounds memory for a runaway log).
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Execute a `seek daemon ...` subcommand and return the process exit code.
 pub fn run_command(action: &DaemonAction) -> Result<i32> {
@@ -93,13 +98,25 @@ fn open_daemon_lock(paths: &AppPaths) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&path).map_err(|source| SeekError::Io {
+    let file = options.open(&path).map_err(|source| SeekError::Io {
         path: path.clone(),
         source,
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = file.metadata() {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(0o600);
+                let _ = file.set_permissions(permissions);
+            }
+        }
+    }
+    Ok(file)
 }
 
-#[allow(clippy::incompatible_msrv)]
 fn try_lock_daemon(file: &File) -> std::result::Result<bool, SeekError> {
     match file.try_lock() {
         Ok(()) => Ok(true),
@@ -147,14 +164,30 @@ fn remove_if_exists(path: &Path) {
 }
 
 fn print_log_tail(path: &Path, max_lines: usize) {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = File::open(path) else {
         return;
     };
+    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start_offset = file_len.saturating_sub(LOG_TAIL_BYTES);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if file.take(LOG_TAIL_BYTES).read_to_end(&mut bytes).is_err() {
+        return;
+    }
+    // Drop the partial first line when we started reading mid-file.
+    if start_offset > 0
+        && let Some(newline) = bytes.iter().position(|&b| b == b'\n')
+    {
+        bytes.drain(..=newline);
+    }
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     for line in &lines[start..] {
-        eprintln!("{line}");
+        eprintln!("{}", escape_display(line.as_bytes(), None));
     }
 }
 
@@ -221,7 +254,7 @@ fn daemon_start(paths: &AppPaths) -> Result<i32> {
             .unwrap_or(0);
         println!(
             "daemon started (pid {pid}, socket {})",
-            paths.daemon_socket_path().display()
+            escape_path(&paths.daemon_socket_path())
         );
         return Ok(0);
     }
@@ -256,7 +289,7 @@ fn print_status_text(payload: &protocol::StatusPayload) {
         payload.pid,
         format_uptime(payload.uptime_ms)
     );
-    println!("socket: {}", payload.socket);
+    println!("socket: {}", escape_text(&payload.socket));
     println!("idle timeout: {}s", payload.idle_timeout_secs);
     if payload.roots.is_empty() {
         println!("roots: none");
@@ -273,10 +306,15 @@ fn print_status_text(payload: &protocol::StatusPayload) {
                 .unwrap_or_else(|| "never".to_string());
             let mut line = format!(
                 "  {} ({}) {} generation={} pending={} last_flush={}",
-                root.path, root.root_id, root.state, generation, root.pending, last_flush
+                escape_text(&root.path),
+                escape_text(&root.root_id),
+                escape_text(&root.state),
+                generation,
+                root.pending,
+                last_flush
             );
             if let Some(error) = &root.last_error {
-                line.push_str(&format!(" error={error}"));
+                line.push_str(&format!(" error={}", escape_text(error)));
             }
             println!("{line}");
         }

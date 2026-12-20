@@ -43,7 +43,7 @@ app/Http/Controllers/TicketController.php:4:38:public function index() { return 
 
 ## Requirements and build
 
-- **Rust:** edition 2024. The crate declares `rust-version = "1.85"`, but the standard-library file-locking API used for index writer locks (`File::try_lock`) is stable since **Rust 1.89**, so build with **Rust 1.89 or newer**. Developed and released with Rust 1.96.1.
+- **Rust:** edition 2024, **Rust 1.89 or newer** (`rust-version = "1.89"`; the standard-library file-locking API used for index writer locks, `File::try_lock`, is stable since 1.89). Developed and released with Rust 1.96.1.
 - **Platforms:** macOS (Apple Silicon) is the primary target. Linux and Windows build and are exercised by CI (`cargo build --all-targets`, `cargo test`, `cargo build --release` on `macos-latest`, `ubuntu-latest`, `windows-latest`). The daemon is Unix-only in 0.1.0; everything else works on Windows.
 - No configuration file, no database, no system service is required.
 

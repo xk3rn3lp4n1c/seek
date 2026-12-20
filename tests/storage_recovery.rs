@@ -227,6 +227,70 @@ fn corrupt_postings_detected_lazily_on_query() {
 }
 
 #[test]
+fn out_of_range_posting_doc_ids_are_rejected_without_panicking() {
+    // A corrupt posting list whose doc id is beyond `files.bin`'s doc count
+    // must surface as a corrupt index (exit 2 strict, scan fallback in auto),
+    // never as a panic (exit 101).
+    let repo = fresh_indexed_repo();
+    let id = root_id(&repo);
+    let trigrams = gen_dir(&repo, &id, 1).join("trigrams.bin");
+    let mut bytes = fs::read(&trigrams).unwrap();
+    let postings_off = u64::from_le_bytes(bytes[56..64].try_into().unwrap()) as usize;
+    let posting_count = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    assert!(posting_count >= 1, "fixture should have trigram postings");
+    // Each posting list holds the single doc id 0, delta-encoded as one byte
+    // `0x00`. Replace every posting byte with `0x05` so decoders see doc id 5
+    // while `files.bin` only has one document.
+    for byte in &mut bytes[postings_off..] {
+        *byte = 0x05;
+    }
+    fs::write(&trigrams, &bytes).unwrap();
+
+    // Strict indexed content query: corrupt index, exit 2, rebuild hint.
+    let out = repo.run(&["needle", "--mode", "indexed", "."]);
+    assert_eq!(
+        code(&out),
+        2,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("corrupt"), "stderr: {err}");
+    assert!(err.contains("seek index rebuild"), "stderr: {err}");
+    assert!(err.contains("out of range"), "stderr: {err}");
+    assert!(!err.contains("panicked"), "stderr: {err}");
+
+    // Auto falls back to a live scan with a warning; result matches scan.
+    let out = repo.run(&["needle", "--mode", "auto", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("falling back to direct scan"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    let auto_records = parse_ndjson(&out.stdout);
+    assert_eq!(records_of(&auto_records, "match").len(), 1);
+    assert_eq!(summary_of(&auto_records)["mode"], "scan");
+
+    let scan_records = parse_ndjson(
+        &repo
+            .run(&["needle", "--mode", "scan", "--json", "."])
+            .stdout,
+    );
+    assert_eq!(
+        result_paths(&auto_records),
+        result_paths(&scan_records),
+        "auto fallback should equal scan"
+    );
+
+    // Indexed name queries never touch postings, but must not panic either.
+    let out = repo.run(&["--file", "a.txt", "--mode", "indexed", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+}
+
+#[test]
 fn traversal_paths_in_files_bin_are_rejected() {
     let repo = TempRepo::new();
     repo.write("src/main.rs", "needle\n");

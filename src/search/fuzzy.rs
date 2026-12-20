@@ -113,11 +113,22 @@ pub fn fuzzy_rank(
     candidates: Vec<FuzzyCandidate>,
     limit: usize,
 ) -> (Vec<FuzzyHit>, usize) {
+    fuzzy_rank_with_pool(Some(pool), query, candidates, limit)
+}
+
+/// Like [`fuzzy_rank`] but accepts an optional pool; `None` scores on the
+/// calling thread (used when worker-pool creation failed).
+pub fn fuzzy_rank_with_pool(
+    pool: Option<&rayon::ThreadPool>,
+    query: &FuzzyQuery,
+    candidates: Vec<FuzzyCandidate>,
+    limit: usize,
+) -> (Vec<FuzzyHit>, usize) {
     if candidates.is_empty() {
         return (Vec::new(), 0);
     }
     let pattern = &query.pattern;
-    let scored: Vec<(usize, u32)> = pool.install(|| {
+    let score_all = || {
         candidates
             .par_iter()
             .enumerate()
@@ -131,8 +142,25 @@ pub fn fuzzy_rank(
                 },
             )
             .filter_map(|entry| entry)
-            .collect()
-    });
+            .collect::<Vec<(usize, u32)>>()
+    };
+    let scored: Vec<(usize, u32)> = match pool {
+        Some(pool) => pool.install(score_all),
+        None => {
+            // No pool available (pool creation failed): score sequentially.
+            let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+            let mut buf = Vec::new();
+            candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| {
+                    pattern
+                        .score(Utf32Str::new(&candidate.haystack, &mut buf), &mut matcher)
+                        .map(|score| (index, score))
+                })
+                .collect()
+        }
+    };
 
     let mut scored = scored;
     scored.sort_by(|&(a_index, a_score), &(b_index, b_score)| {

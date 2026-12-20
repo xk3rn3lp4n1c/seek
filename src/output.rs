@@ -56,34 +56,69 @@ pub fn escape_display(bytes: &[u8], expand_tabs: Option<usize>) -> String {
     let decoded = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(decoded.len());
     for ch in decoded.chars() {
-        if ch == '\t' {
-            match expand_tabs {
-                Some(width) => {
-                    for _ in 0..width {
-                        out.push(' ');
-                    }
-                }
-                None => out.push('\t'),
-            }
-            continue;
-        }
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
-            )
-        {
-            let code = ch as u32;
-            if code <= 0x7F {
-                out.push_str(&format!("\\x{code:02X}"));
-            } else {
-                out.push_str(&format!("\\u{{{code:04X}}}"));
-            }
-            continue;
-        }
-        out.push(ch);
+        push_escaped_char(ch, expand_tabs, &mut out);
     }
     out
+}
+
+fn push_escaped_char(ch: char, expand_tabs: Option<usize>, out: &mut String) {
+    if ch == '\t' {
+        match expand_tabs {
+            Some(width) => {
+                for _ in 0..width {
+                    out.push(' ');
+                }
+            }
+            None => out.push('\t'),
+        }
+        return;
+    }
+    if ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+    {
+        let code = ch as u32;
+        if code <= 0x7F {
+            out.push_str(&format!("\\x{code:02X}"));
+        } else {
+            out.push_str(&format!("\\u{{{code:04X}}}"));
+        }
+        return;
+    }
+    out.push(ch);
+}
+
+/// Escape dynamic CLI text (paths, names, errors) for human-readable output.
+pub fn escape_text(text: &str) -> String {
+    escape_display(text.as_bytes(), None)
+}
+
+/// Escape `text` and remap Unicode-scalar `positions` (indices into `text`)
+/// into Unicode-scalar indices into the escaped string.
+///
+/// Escaping can expand one character into several (`\x1B`), so positions from
+/// a matcher over the raw text must be shifted to stay meaningful for the
+/// emitted path. A position that points at an escaped character maps to the
+/// first character of its escape sequence.
+pub fn escape_display_remap_positions(text: &str, positions: &[u32]) -> (String, Vec<u32>) {
+    let mut out = String::with_capacity(text.len());
+    let char_count = text.chars().count();
+    let mut mapping: Vec<u32> = Vec::with_capacity(char_count + 1);
+    let mut out_chars: u32 = 0;
+    for ch in text.chars() {
+        mapping.push(out_chars);
+        let before = out.len();
+        push_escaped_char(ch, None, &mut out);
+        out_chars += out[before..].chars().count() as u32;
+    }
+    mapping.push(out_chars);
+    let remapped = positions
+        .iter()
+        .map(|&position| mapping.get(position as usize).copied().unwrap_or(out_chars))
+        .collect();
+    (out, remapped)
 }
 
 /// Rendered snippet: text after trimming/windowing/escaping plus byte ranges
@@ -421,7 +456,8 @@ fn escape_str(text: &str) -> String {
     escape_display(text.as_bytes(), None)
 }
 
-fn escape_path(path: &Path) -> String {
+/// Escape a path for display in JSON or human-readable output.
+pub fn escape_path(path: &Path) -> String {
     escape_display(path.as_os_str().as_encoded_bytes(), None)
 }
 
@@ -862,14 +898,15 @@ impl<W: Write, E: Write> Writer<W, E> {
 
     fn on_fuzzy(&mut self, ev: &FuzzyEvent) -> ControlFlow<()> {
         if self.opts.json {
+            let (path, positions) = escape_display_remap_positions(&ev.path.display, &ev.positions);
             let record = JsonFuzzy {
                 kind: "fuzzy",
-                path: escape_str(&ev.path.display),
+                path,
                 abs_path: escape_path(&ev.path.abs),
                 root_id: root_id_hex(ev.path.root_id),
                 root: escape_path(&ev.path.root),
                 score: ev.score,
-                positions: ev.positions.clone(),
+                positions,
                 is_dir: ev.is_dir,
             };
             let mut line = serde_json::to_string(&record).expect("fuzzy serialization cannot fail");
@@ -976,6 +1013,28 @@ mod tests {
         );
         assert_eq!(escape_display(b"ok \xff\xfe", None), "ok \u{FFFD}\u{FFFD}");
         assert_eq!(escape_display("café".as_bytes(), None), "café");
+    }
+
+    #[test]
+    fn remapped_positions_index_into_escaped_path() {
+        // Raw: "a\x1bb" -> chars ['a', '\x1b', 'b'] (indices 0,1,2)
+        // Escaped: "a\\x1Bb" -> chars ['a','\\','x','1','B','b'] (indices 0..5)
+        let (escaped, positions) = escape_display_remap_positions("a\x1bb", &[0, 1, 2]);
+        assert_eq!(escaped, "a\\x1Bb");
+        assert_eq!(positions, vec![0, 1, 5]);
+        let chars: Vec<char> = escaped.chars().collect();
+        assert_eq!(chars[positions[0] as usize], 'a');
+        assert_eq!(chars[positions[1] as usize], '\\');
+        assert_eq!(chars[positions[2] as usize], 'b');
+
+        // Out-of-range positions clamp to the escaped length.
+        let (_, positions) = escape_display_remap_positions("ab", &[99]);
+        assert_eq!(positions, vec![2]);
+
+        // Unicode bidi override expands to `\u{202E}` (8 chars).
+        let (escaped, positions) = escape_display_remap_positions("x\u{202E}y", &[0, 1, 2]);
+        assert_eq!(escaped, "x\\u{202E}y");
+        assert_eq!(positions, vec![0, 1, 9]);
     }
 
     #[test]

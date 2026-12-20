@@ -753,3 +753,42 @@ fn global_missing_root_warns_and_strict_indexed_requires_all_valid() {
     assert_eq!(summary_of(&records)["freshness"], "snapshot");
     assert_eq!(summary_of(&records)["mode"], "indexed");
 }
+
+#[cfg(unix)]
+#[test]
+fn fuzzy_json_positions_index_into_escaped_path() {
+    let repo = TempRepo::new();
+    // Control character before the matched letters forces escaping to expand
+    // the path (`\x1B`), shifting all later scalar indices.
+    repo.write("a\x1bneedle.txt", "needle\n");
+
+    let out = repo.run(&["--fuzzy", "needle", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let records = parse_ndjson(&out.stdout);
+    let hits = fuzzy_records(&records);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let hit = hits[0];
+    let path = hit["path"].as_str().unwrap();
+    assert_eq!(path, "a\\x1Bneedle.txt");
+    let positions: Vec<u32> = hit["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_u64().unwrap() as u32)
+        .collect();
+    assert!(!positions.is_empty());
+    let chars: Vec<char> = path.chars().collect();
+    assert!(
+        positions
+            .iter()
+            .all(|&index| (index as usize) < chars.len()),
+        "positions {positions:?} must index into escaped path {path:?}"
+    );
+    assert_eq!(
+        selected_chars(path, &positions),
+        "needle",
+        "positions {positions:?} should select the matched letters in the escaped path {path:?}"
+    );
+    // The first match position is after the 5-char `a\x1B` prefix (raw index 2).
+    assert_eq!(positions[0], 5, "positions: {positions:?}");
+}

@@ -1149,3 +1149,64 @@ fn in_memory_batch_apply_with_synthetic_raw_changes_publishes_generation() {
     let (found, _) = indexed_search(&repo, "ignored");
     assert!(found.iter().any(|p| p == "ignored.txt"), "{found:?}");
 }
+
+#[test]
+fn daemon_status_escapes_control_characters_in_root_paths() {
+    let repo = TempRepo::new();
+    let evil = "evil\x1b]0;PWNED\x07root";
+    repo.write(&format!("{evil}/needle.txt"), "needle here\n");
+    let out = repo.run(&["index", "add", evil]);
+    assert_eq!(code(&out), 0, "stderr: {:?}", stderr(&out));
+    assert!(!out.stdout.contains(&0x1b) && !out.stdout.contains(&0x07));
+
+    let guard = start_daemon(&repo, &[]);
+    wait_for_condition(
+        Duration::from_secs(10),
+        "daemon status to list the root",
+        || {
+            client(&repo)
+                .status()
+                .ok()
+                .is_some_and(|payload| payload.roots.iter().any(|root| root.path.contains(evil)))
+        },
+    );
+
+    let out = repo.run(&["daemon", "status"]);
+    assert_eq!(code(&out), 0, "stderr: {:?}", stderr(&out));
+    for (label, bytes) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+        assert!(
+            !bytes.contains(&0x1b),
+            "daemon status {label} leaked raw ESC: {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert!(
+            !bytes.contains(&0x07),
+            "daemon status {label} leaked raw BEL: {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    assert!(
+        stdout(&out).contains("evil\\x1B]0;PWNED\\x07root"),
+        "escaped path expected: {:?}",
+        stdout(&out)
+    );
+    drop(guard);
+}
+
+#[test]
+fn daemon_start_tightens_loose_daemon_lock_permissions() {
+    let repo = TempRepo::new();
+    let daemon_dir = repo.data_dir().join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    let lock = daemon_dir.join("daemon.lock");
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let guard = start_daemon(&repo, &[]);
+    assert_eq!(
+        fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "daemon.lock should be tightened to 0600 on daemon start"
+    );
+    drop(guard);
+}

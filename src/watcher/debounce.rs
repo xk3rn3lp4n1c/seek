@@ -21,6 +21,10 @@ use std::time::Duration;
 pub const QUIET_WINDOW_MS: u64 = 400;
 /// Maximum latency: flush at the latest this long after the first pending change.
 pub const MAX_LATENCY_MS: u64 = 2000;
+/// Upper bound on distinct pending paths per root. A larger pending set is
+/// collapsed into a single [`ChangeKind::RescanRoot`] so a watcher flood cannot
+/// grow memory without bound.
+pub const MAX_PENDING_ENTRIES: usize = 100_000;
 
 /// Coalesced kind of change for one root-relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +45,11 @@ pub struct Debouncer {
     pending: HashMap<PathBuf, ChangeKind>,
     first_at: Option<u64>,
     last_at: Option<u64>,
+    /// Mirrors `pending[PathBuf::new()] == RescanRoot`.
+    rescan_root: bool,
+    /// Number of `RescanDir` entries in `pending` (keeps the common
+    /// no-rescan fast path O(1) even with a large pending map).
+    rescan_dirs: usize,
 }
 
 impl Debouncer {
@@ -60,36 +69,53 @@ impl Debouncer {
         // RescanRoot dominates everything, including previously queued rescans.
         if matches!(kind, ChangeKind::RescanRoot) {
             self.pending.clear();
+            self.rescan_dirs = 0;
             self.pending.insert(PathBuf::new(), ChangeKind::RescanRoot);
+            self.rescan_root = true;
             return;
         }
         // Once a root rescan is pending, every finer change is dominated.
-        if self
-            .pending
-            .values()
-            .any(|existing| matches!(existing, ChangeKind::RescanRoot))
-        {
+        if self.rescan_root {
+            return;
+        }
+        // Escalate a flooded pending set to a single root rescan.
+        if self.pending.len() >= MAX_PENDING_ENTRIES && !self.pending.contains_key(&rel) {
+            self.pending.clear();
+            self.rescan_dirs = 0;
+            self.pending.insert(PathBuf::new(), ChangeKind::RescanRoot);
+            self.rescan_root = true;
             return;
         }
 
         match kind {
             ChangeKind::RescanDir(dir) => {
                 // An existing rescan of an ancestor directory already covers this one.
-                let covered = self.pending.iter().any(|(path, existing)| {
-                    matches!(existing, ChangeKind::RescanDir(_)) && dir.starts_with(path)
-                });
+                let covered = self.rescan_dirs > 0
+                    && self.pending.iter().any(|(path, existing)| {
+                        matches!(existing, ChangeKind::RescanDir(_)) && dir.starts_with(path)
+                    });
                 if covered {
                     return;
                 }
                 // The new rescan dominates every pending change at or below `dir`.
-                self.pending.retain(|path, _| !path.starts_with(&dir));
+                let mut removed_dirs = 0usize;
+                self.pending.retain(|path, existing| {
+                    let keep = !path.starts_with(&dir);
+                    if !keep && matches!(existing, ChangeKind::RescanDir(_)) {
+                        removed_dirs += 1;
+                    }
+                    keep
+                });
+                self.rescan_dirs -= removed_dirs;
+                self.rescan_dirs += 1;
                 self.pending.insert(dir.clone(), ChangeKind::RescanDir(dir));
             }
             ChangeKind::Upsert | ChangeKind::Remove => {
                 // Covered by a pending directory rescan?
-                let covered = self.pending.iter().any(|(path, existing)| {
-                    matches!(existing, ChangeKind::RescanDir(_)) && rel.starts_with(path)
-                });
+                let covered = self.rescan_dirs > 0
+                    && self.pending.iter().any(|(path, existing)| {
+                        matches!(existing, ChangeKind::RescanDir(_)) && rel.starts_with(path)
+                    });
                 if covered {
                     return;
                 }
@@ -139,6 +165,8 @@ impl Debouncer {
         let pending = std::mem::take(&mut self.pending);
         self.first_at = None;
         self.last_at = None;
+        self.rescan_root = false;
+        self.rescan_dirs = 0;
         let mut out: Vec<(PathBuf, ChangeKind)> = pending.into_iter().collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -149,6 +177,8 @@ impl Debouncer {
         self.pending.clear();
         self.first_at = None;
         self.last_at = None;
+        self.rescan_root = false;
+        self.rescan_dirs = 0;
     }
 }
 
@@ -258,6 +288,22 @@ mod tests {
         // An empty RescanDir path normalizes to RescanRoot.
         d.record(p("x.txt"), ChangeKind::Upsert, 20);
         d.record(p(""), ChangeKind::RescanDir(p("")), 21);
+        assert_eq!(d.take(), vec![(p(""), ChangeKind::RescanRoot)]);
+    }
+
+    #[test]
+    fn pending_flood_escalates_to_rescan_root() {
+        let mut d = Debouncer::new();
+        for i in 0..MAX_PENDING_ENTRIES {
+            d.record(p(&format!("f{i}.txt")), ChangeKind::Upsert, 1_000);
+        }
+        assert_eq!(d.len(), MAX_PENDING_ENTRIES);
+        // Existing keys keep coalescing without escalation.
+        d.record(p("f0.txt"), ChangeKind::Remove, 1_001);
+        assert_eq!(d.len(), MAX_PENDING_ENTRIES);
+        // One more distinct path collapses everything to a root rescan.
+        d.record(p("one-too-many.txt"), ChangeKind::Upsert, 1_002);
+        assert_eq!(d.len(), 1);
         assert_eq!(d.take(), vec![(p(""), ChangeKind::RescanRoot)]);
     }
 

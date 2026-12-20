@@ -15,6 +15,9 @@ pub const DEFAULT_MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 pub const FUZZY_DEFAULT_LIMIT: usize = 100;
 /// Upper bound used when auto-detecting the worker count.
 pub const MAX_AUTO_THREADS: usize = 32;
+/// Upper bound for an explicit `--threads N` value. Larger values are clamped
+/// so a huge request cannot exhaust thread stacks or abort pool creation.
+pub const MAX_THREADS: usize = 256;
 /// Environment variable overriding the data directory (tests, power users).
 pub const DATA_DIR_ENV: &str = "SEEK_DATA_DIR";
 /// Application directory name under the platform data directory.
@@ -42,7 +45,16 @@ impl AppPaths {
     /// Nothing is created until [`AppPaths::ensure_layout`] is called.
     pub fn resolve() -> Result<Self> {
         match std::env::var_os(DATA_DIR_ENV) {
-            Some(value) if !value.is_empty() => Ok(Self::from_data_dir(PathBuf::from(value))),
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    return Err(SeekError::InvalidArgs(format!(
+                        "{DATA_DIR_ENV} must be an absolute path: '{}'",
+                        path.display()
+                    )));
+                }
+                Ok(Self::from_data_dir(path))
+            }
             _ => {
                 let base = dirs::data_dir().ok_or_else(|| {
                     SeekError::Other(format!(

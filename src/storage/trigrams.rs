@@ -464,6 +464,38 @@ impl TrigramIndexReader {
 
     /// Intersect posting lists for unique query trigrams, ascending doc ids.
     pub fn candidates(&self, tris: &[u32], max_candidates: usize) -> Result<Candidates> {
+        self.candidates_impl(tris, max_candidates, None)
+    }
+
+    /// Like [`TrigramIndexReader::candidates`] but rejects decoded doc ids
+    /// `>= doc_count` as [`SeekError::IndexCorrupt`] (a corrupt posting list
+    /// must not reach callers that index into `files.bin`).
+    pub fn candidates_bounded(
+        &self,
+        tris: &[u32],
+        max_candidates: usize,
+        doc_count: u32,
+    ) -> Result<Candidates> {
+        self.candidates_impl(tris, max_candidates, Some(doc_count))
+    }
+
+    fn check_doc(&self, doc: u32, doc_count: Option<u32>) -> Result<()> {
+        if let Some(count) = doc_count
+            && doc >= count
+        {
+            return Err(self.corrupt(format!(
+                "posting doc id {doc} is out of range (doc count {count})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn candidates_impl(
+        &self,
+        tris: &[u32],
+        max_candidates: usize,
+        doc_count: Option<u32>,
+    ) -> Result<Candidates> {
         if tris.is_empty() {
             // Never produced by a ≥3-byte query; signal "cannot use index".
             return Ok(Candidates::TooMany { smallest: u64::MAX });
@@ -488,6 +520,7 @@ impl TrigramIndexReader {
         let mut count: u64 = 0;
         let mut too_many = false;
         while let Some(doc) = decoder.next_doc().map_err(|e| self.corrupt(e))? {
+            self.check_doc(doc, doc_count)?;
             count += 1;
             if count <= max_candidates as u64 {
                 candidates.push(doc);
@@ -510,6 +543,7 @@ impl TrigramIndexReader {
             next.clear();
             let mut i = 0usize;
             while let Some(doc) = decoder.next_doc().map_err(|e| self.corrupt(e))? {
+                self.check_doc(doc, doc_count)?;
                 while i < candidates.len() && candidates[i] < doc {
                     i += 1;
                 }

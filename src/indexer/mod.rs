@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::cli::{IndexAction, IndexPolicyArgs};
-use crate::config::{AppPaths, MAX_AUTO_THREADS, format_unix_ms, human_bytes};
+use crate::config::{AppPaths, MAX_AUTO_THREADS, MAX_THREADS, format_unix_ms, human_bytes};
 use crate::error::{Result, SeekError};
+use crate::output::{escape_path, escape_text};
 use crate::search::{DaemonFreshness, ReconcileCounts};
 use crate::storage::RootId;
 use crate::storage::generation::{Generation, GenerationMeta, OpenOutcome, next_generation};
@@ -150,7 +151,7 @@ pub fn run_command(action: &IndexAction) -> Result<i32> {
 
 fn effective_threads(requested: usize) -> usize {
     if requested > 0 {
-        requested
+        requested.clamp(1, MAX_THREADS)
     } else {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -203,13 +204,28 @@ pub fn build_enrolled_root(
 pub fn format_indexed_line(path: &Path, id: RootId, report: &BuildReport) -> String {
     format!(
         "Indexed {} (id {}) — {} files, {} trigrams, {}, {:.2} s",
-        path.display(),
+        escape_path(path),
         id.to_hex(),
         report.doc_count,
         report.trigram_count,
         human_bytes(report.index_bytes()),
         report.duration.as_secs_f64()
     )
+}
+
+/// Print a fatal error to stderr with dynamic text escaped for terminals.
+fn report_error(err: &SeekError) {
+    eprintln!("error: {}", escape_text(&err.to_string()));
+}
+
+/// Print the `--include-sensitive` warning once before an index build.
+fn warn_include_sensitive(policy: &IndexPolicy) {
+    if policy.include_sensitive {
+        eprintln!(
+            "seek: warning: {}",
+            escape_text(crate::policy::INCLUDE_SENSITIVE_WARNING)
+        );
+    }
 }
 
 // ── Progress display (TTY only, ≤ 4 Hz) ─────────────────────────────────────
@@ -226,7 +242,7 @@ impl ProgressLine {
         Self {
             active,
             last: std::sync::Mutex::new(Instant::now() - Duration::from_secs(10)),
-            label,
+            label: escape_text(&label),
         }
     }
 
@@ -268,6 +284,7 @@ fn index_add(args: &[PathBuf], policy_args: &IndexPolicyArgs) -> Result<i32> {
     paths.ensure_layout()?;
     let policy = IndexPolicy::from_args(policy_args);
     let threads = effective_threads(policy_args.threads);
+    warn_include_sensitive(&policy);
 
     let registry_lock = RegistryLock::acquire(&paths, DEFAULT_LOCK_TIMEOUT)?;
     let mut registry = Registry::load(&paths)?;
@@ -277,7 +294,7 @@ fn index_add(args: &[PathBuf], policy_args: &IndexPolicyArgs) -> Result<i32> {
         match add_one(&paths, &mut registry, arg, &policy, threads) {
             Ok(line) => println!("{line}"),
             Err(err) => {
-                eprintln!("error: {err}");
+                report_error(&err);
                 failed = true;
             }
         }
@@ -499,9 +516,9 @@ fn index_list(json: bool) -> Result<i32> {
             .map(|info| {
                 let meta = info.meta.as_ref();
                 vec![
-                    info.root.id.clone(),
-                    info.root.name.clone(),
-                    info.root.path.clone(),
+                    escape_text(&info.root.id),
+                    escape_text(&info.root.name),
+                    escape_text(&info.root.path),
                     meta.map(|m| m.doc_count.to_string())
                         .unwrap_or_else(|| "-".to_string()),
                     info.index_bytes
@@ -611,9 +628,9 @@ fn format_max_size(bytes: u64) -> String {
     const MIB: u64 = 1024 * KIB;
     if bytes == 0 {
         "0".to_string()
-    } else if bytes % MIB == 0 {
+    } else if bytes.is_multiple_of(MIB) {
         format!("{}M", bytes / MIB)
-    } else if bytes % KIB == 0 {
+    } else if bytes.is_multiple_of(KIB) {
         format!("{}K", bytes / KIB)
     } else {
         bytes.to_string()
@@ -643,7 +660,9 @@ fn status_text(paths: &AppPaths, inspections: &[RootInspection]) {
         }
         println!(
             "root:       {} (id {}, name {})",
-            info.root.path, info.root.id, info.root.name
+            escape_text(&info.root.path),
+            escape_text(&info.root.id),
+            escape_text(&info.root.name)
         );
         match info.state {
             "ok" => {
@@ -655,7 +674,7 @@ fn status_text(paths: &AppPaths, inspections: &[RootInspection]) {
                         generation,
                         format_unix_ms(meta.built_at_unix_ms),
                         format_age(age_secs),
-                        meta.built_by,
+                        escape_text(&meta.built_by),
                         meta.build_duration_ms as f64 / 1000.0
                     );
                     println!(
@@ -696,7 +715,7 @@ fn status_text(paths: &AppPaths, inspections: &[RootInspection]) {
                 }
             }
             other => match &info.detail {
-                Some(detail) => println!("state:      {other} ({detail})"),
+                Some(detail) => println!("state:      {other} ({})", escape_text(detail)),
                 None => println!("state:      {other}"),
             },
         }
@@ -711,7 +730,7 @@ fn status_text(paths: &AppPaths, inspections: &[RootInspection]) {
             _ => println!("daemon:     not running"),
         }
     }
-    println!("data dir:   {}", paths.data_dir().display());
+    println!("data dir:   {}", escape_path(paths.data_dir()));
 }
 
 fn index_status(path: Option<&Path>, json: bool) -> Result<i32> {
@@ -768,12 +787,13 @@ fn index_rebuild(path: Option<&Path>, policy_args: &IndexPolicyArgs) -> Result<i
     };
     let policy = IndexPolicy::from_args(policy_args);
     let threads = effective_threads(policy_args.threads);
+    warn_include_sensitive(&policy);
     let mut failed = false;
     for root in selected {
         match rebuild_one(&paths, &root, &policy, threads) {
             Ok(line) => println!("{line}"),
             Err(err) => {
-                eprintln!("error: {err}");
+                report_error(&err);
                 failed = true;
             }
         }
@@ -859,13 +879,17 @@ fn index_remove(selectors: &[PathBuf], yes: bool) -> Result<i32> {
         let root = match registry.resolve_selector(selector) {
             Ok(root) => root.clone(),
             Err(err) => {
-                eprintln!("error: {err}");
+                report_error(&err);
                 failed = true;
                 continue;
             }
         };
         if !yes {
-            let prompt = format!("Remove index for {} (id {})? [y/N]", root.path, root.id);
+            let prompt = format!(
+                "Remove index for {} (id {})? [y/N]",
+                escape_text(&root.path),
+                escape_text(&root.id)
+            );
             match confirm(&prompt) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -876,37 +900,38 @@ fn index_remove(selectors: &[PathBuf], yes: bool) -> Result<i32> {
             }
         }
         let Some(id) = root.root_id() else {
-            eprintln!("error: invalid root id {}", root.id);
+            eprintln!("error: invalid root id {}", escape_text(&root.id));
             failed = true;
             continue;
         };
         let lock = match RootLock::acquire_for(&paths, id, &root.path_buf(), DEFAULT_LOCK_TIMEOUT) {
             Ok(lock) => lock,
             Err(err) => {
-                eprintln!("error: {err}");
+                report_error(&err);
                 failed = true;
                 continue;
             }
         };
         registry.roots.retain(|entry| entry.id != root.id);
         if let Err(err) = registry.save(&paths) {
-            eprintln!("error: {err}");
+            report_error(&err);
             failed = true;
             continue;
         }
         let root_dir = paths.root_dir(&id);
         if let Err(source) = remove_dir_if_exists(&root_dir) {
-            eprintln!(
-                "error: {}",
-                SeekError::Io {
-                    path: root_dir,
-                    source
-                }
-            );
+            report_error(&SeekError::Io {
+                path: root_dir,
+                source,
+            });
             failed = true;
         }
         drop(lock);
-        println!("Removed {} (id {})", root.path, root.id);
+        println!(
+            "Removed {} (id {})",
+            escape_text(&root.path),
+            escape_text(&root.id)
+        );
     }
     drop(registry_lock);
     Ok(if failed {
@@ -949,20 +974,17 @@ fn index_clear(yes: bool) -> Result<i32> {
         let lock = match RootLock::acquire_for(&paths, id, &root.path_buf(), DEFAULT_LOCK_TIMEOUT) {
             Ok(lock) => lock,
             Err(err) => {
-                eprintln!("error: {err}");
+                report_error(&err);
                 failed = true;
                 continue;
             }
         };
         let root_dir = paths.root_dir(&id);
         if let Err(source) = remove_dir_if_exists(&root_dir) {
-            eprintln!(
-                "error: {}",
-                SeekError::Io {
-                    path: root_dir,
-                    source
-                }
-            );
+            report_error(&SeekError::Io {
+                path: root_dir,
+                source,
+            });
             failed = true;
         }
         drop(lock);

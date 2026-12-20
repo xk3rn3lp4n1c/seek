@@ -1490,3 +1490,41 @@ fn broken_pipe_stops_cleanly_with_exit_zero() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn huge_thread_count_is_clamped_without_panicking() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "needle here\n");
+
+    let out = repo.run(&["needle", "--threads", "100000", "--stats", "."]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("a.txt:1:1:needle here"));
+    assert!(
+        stderr(&out).contains("threads: 256"),
+        "threads should be clamped to 256: {}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("panicked"));
+
+    // The index build and indexed verification paths clamp too.
+    let out = repo.run(&["index", "add", ".", "--threads", "100000"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let out = repo.run(&[
+        "needle",
+        "--mode",
+        "indexed",
+        "--threads",
+        "100000",
+        "--json",
+        ".",
+    ]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let records = parse_ndjson(&out.stdout);
+    assert_eq!(records_of(&records, "match").len(), 1);
+}

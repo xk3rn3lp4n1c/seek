@@ -72,16 +72,14 @@ impl RegistryLock {
     }
 }
 
-// `File::unlock`/`try_lock` are stable since Rust 1.89; the crate MSRV is 1.85
-// but the architecture (§5.4, §11) mandates the std file-locking API.
-#[allow(clippy::incompatible_msrv)]
+// `File::unlock`/`try_lock` are stable since Rust 1.89; the crate MSRV is 1.89
+// (architecture §5.4, §11 mandates the std file-locking API).
 impl Drop for RootLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
 }
 
-#[allow(clippy::incompatible_msrv)]
 impl Drop for RegistryLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
@@ -115,7 +113,6 @@ fn open_lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[allow(clippy::incompatible_msrv)]
 fn wait_for_lock(
     file: &File,
     path: &Path,

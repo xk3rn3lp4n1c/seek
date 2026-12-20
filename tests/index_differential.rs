@@ -668,3 +668,82 @@ fn scope_queries_subdirectories_and_single_files() {
     let out = run_mode(&repo, &["--dir", "main", "--json", "src/main.rs"], "scan");
     assert_eq!(code(&out), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn without_follow_ignores_symlinked_ancestors_from_follow_index() {
+    let repo = TempRepo::new();
+    repo.write("inside.txt", "needle inside\n");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), "needle secret\n").unwrap();
+    repo.symlink("linkdir", outside.path());
+
+    // The index is built with --follow, so it records linkdir/secret.txt.
+    let out = repo.run(&["index", "add", ".", "--follow"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+
+    // Strict indexed content query WITHOUT --follow must not reach the file
+    // through the symlinked ancestor directory.
+    let out = repo.run(&["needle", "--mode", "indexed", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let records = parse_ndjson(&out.stdout);
+    let paths = result_paths(&records);
+    assert!(
+        !paths.iter().any(|path| path.contains("linkdir")),
+        "indexed without --follow followed a symlinked ancestor: {paths:?}"
+    );
+    assert!(paths.iter().any(|path| path == "inside.txt"), "{paths:?}");
+
+    // Auto mode equals scan mode (neither follows symlinks).
+    let auto = repo.run(&["needle", "--mode", "auto", "--json", "."]);
+    assert_eq!(code(&auto), 0, "stderr: {}", stderr(&auto));
+    let scan = repo.run(&["needle", "--mode", "scan", "--json", "."]);
+    assert_eq!(code(&scan), 0, "stderr: {}", stderr(&scan));
+    let mut auto_paths = result_paths(&parse_ndjson(&auto.stdout));
+    let mut scan_paths = result_paths(&parse_ndjson(&scan.stdout));
+    auto_paths.sort();
+    scan_paths.sort();
+    assert_eq!(
+        auto_paths, scan_paths,
+        "auto must match scan without --follow"
+    );
+    assert!(
+        !auto_paths.iter().any(|path| path.contains("linkdir")),
+        "{auto_paths:?}"
+    );
+
+    // Name query on the index table: strict indexed without --follow.
+    for args in [
+        vec!["--file", "secret", "--mode", "indexed", "--json", "."],
+        vec!["--file", "secret", "--mode", "auto", "--json", "."],
+    ] {
+        let out = repo.run(&args);
+        let records = parse_ndjson(&out.stdout);
+        assert!(
+            records_of(&records, "file").is_empty(),
+            "{args:?} returned a symlinked hit: {:?}",
+            result_paths(&records)
+        );
+    }
+
+    // Fuzzy path-table hits are filtered the same way.
+    let out = repo.run(&["--fuzzy", "secret", "--mode", "indexed", "--json", "."]);
+    let records = parse_ndjson(&out.stdout);
+    assert!(
+        records_of(&records, "fuzzy").is_empty(),
+        "fuzzy indexed without --follow leaked a symlinked path: {:?}",
+        result_paths(&records)
+    );
+
+    // Querying WITH --follow against the --follow index may return the file.
+    let out = repo.run(&["needle", "--follow", "--mode", "indexed", "--json", "."]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let records = parse_ndjson(&out.stdout);
+    let paths = result_paths(&records);
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.contains("linkdir") && path.ends_with("secret.txt")),
+        "{paths:?}"
+    );
+}

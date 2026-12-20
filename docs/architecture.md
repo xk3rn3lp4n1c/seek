@@ -669,7 +669,7 @@ impl App { pub fn update(&mut self, ev: AppEvent) -> Vec<Command>; }   // no ter
 ## 11. Dependencies (`Cargo.toml`)
 
 ```toml
-[package] name = "seek"; version = "0.1.0"; edition = "2024"; rust-version = "1.85"; license = "MIT OR Apache-2.0"; default-run = "seek"
+[package] name = "seek"; version = "0.1.0"; edition = "2024"; rust-version = "1.89"; license = "MIT OR Apache-2.0"; default-run = "seek"
 [profile.release] lto = "thin"; codegen-units = 1
 
 [dependencies]
@@ -812,7 +812,7 @@ The plan above is kept as the engineering record. This section lists the places 
 
 1. **Walker git semantics are hybrid, not `require_git(false)` everywhere (§4).** `scanner::in_git_repo(root)` is true when a `.git` entry (directory or file) exists at `root` or any ancestor. `scanner::configure_walk_builder` then sets `parents(true)` + `require_git(true)` inside a repository (ignore rules gated to the repository; the repo-root `.gitignore` applies to subdirectory searches; ancestors above the repo are excluded) and `parents(false)` + `require_git(false)` outside one (ignore files at/under the search root apply; ancestor `.gitignore` files above the root are never loaded). The §4 paragraph has been rewritten accordingly; `tests/ignore_policy.rs` locks all four cases.
 
-2. **Effective minimum toolchain is Rust 1.89, not 1.85.** `Cargo.toml` still declares `rust-version = "1.85"` (edition 2024), but the writer locks use `std::fs::File::try_lock`/`unlock`, stable only since Rust 1.89; `src/storage/lock.rs` and `src/daemon/mod.rs` carry `#[allow(clippy::incompatible_msrv)]` for it. The header of this document names Rust 1.96.1, the toolchain used to develop and release. `README.md` documents 1.89+ as the requirement. Aligning `rust-version` in `Cargo.toml` to `1.89` is a pending one-line cleanup (not done by the docs work package, which does not edit `Cargo.toml`).
+2. **Minimum toolchain is Rust 1.89.** `Cargo.toml` declares `rust-version = "1.89"` (edition 2024), matching the writer locks' use of `std::fs::File::try_lock`/`unlock` (stable since Rust 1.89); the former `#[allow(clippy::incompatible_msrv)]` allows were removed. The header of this document names Rust 1.96.1, the toolchain used to develop and release. `README.md` documents 1.89+ as the requirement.
 
 3. **`index rebuild` replaces the stored policy.** `index_rebuild` builds the `IndexPolicy` from its command-line flags only (`IndexPolicy::from_args`); it does not inherit the policy recorded in `meta.json`. `seek index rebuild <root>` with no policy flags rebuilds with the defaults (`hidden=false no_ignore=false include_sensitive=false follow_links=false max_file_size=4M`). To keep a non-default policy, pass the flags again (e.g. `seek index rebuild <root> --hidden`). Documented in `docs/cli.md` §7.4. The plan's `index rebuild [PATH] [INDEX POLICY OPTIONS]` grammar is unchanged.
 
