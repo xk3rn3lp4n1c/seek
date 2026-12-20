@@ -195,6 +195,38 @@ pub fn parse_size(input: &str) -> std::result::Result<u64, String> {
         .ok_or_else(|| format!("invalid size '{input}': number is too large"))
 }
 
+/// Format a Unix millisecond timestamp as `YYYY-MM-DD HH:MM:SS` in UTC.
+///
+/// Uses the civil-from-days algorithm (no external date dependency); status
+/// output is deterministic across time zones.
+pub fn format_unix_ms(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 → (year, month, day).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
 /// Render a byte count for the stats block (`24 B`, `18.4 KiB`, `1.2 MiB`).
 pub fn human_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
@@ -245,5 +277,15 @@ mod tests {
         assert_eq!(human_bytes(24), "24 B");
         assert_eq!(human_bytes(1024), "1.0 KiB");
         assert_eq!(human_bytes(18 * 1024 * 1024), "18.0 MiB");
+    }
+
+    #[test]
+    fn unix_ms_datetime_formatting() {
+        assert_eq!(format_unix_ms(0), "1970-01-01 00:00:00");
+        assert_eq!(format_unix_ms(1_700_000_000_000), "2023-11-14 22:13:20");
+        assert_eq!(format_unix_ms(1_000), "1970-01-01 00:00:01");
+        assert_eq!(format_unix_ms(86_400_000), "1970-01-02 00:00:00");
+        // 2024 is a leap year: 2024-02-29.
+        assert_eq!(format_unix_ms(1_709_164_800_000), "2024-02-29 00:00:00");
     }
 }

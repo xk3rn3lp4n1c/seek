@@ -45,3 +45,19 @@ tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
 criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "literal"
+harness = false
+
+[[bench]]
+name = "trigram"
+harness = false
+
+[[bench]]
+name = "verify"
+harness = false
+
+[[bench]]
+name = "fuzzy"
+harness = false

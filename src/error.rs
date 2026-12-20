@@ -11,6 +11,73 @@ pub enum SeekError {
     #[error("path not found: {}", .path.display())]
     PathNotFound { path: PathBuf },
 
+    /// Strict `--mode indexed` for a path outside every enrolled root.
+    #[error(
+        "--mode indexed requires an indexed root: '{}' is not inside an enrolled root (run 'seek index add {}')",
+        .path.display(),
+        .path.display()
+    )]
+    NotEnrolled { path: PathBuf },
+
+    /// Strict `--mode indexed` for a query the trigram index cannot answer.
+    #[error(
+        "--mode indexed requires a case-sensitive literal query of at least 3 bytes without --regex/--ignore-case/--fuzzy; use --mode auto"
+    )]
+    QueryNotEligible,
+
+    /// Strict `--mode indexed` against a root whose generation is unusable.
+    #[error(
+        "index for {} is {}; run 'seek index rebuild {}'",
+        .root.display(),
+        .state,
+        .root.display()
+    )]
+    IndexUnavailable { root: PathBuf, state: String },
+
+    /// Strict `--mode indexed` query policy is looser than the index policy.
+    #[error(
+        "index for {} was built {}; use --mode auto (reconciles live) or run 'seek index rebuild {} {}'",
+        .root.display(),
+        .detail,
+        .root.display(),
+        .flag
+    )]
+    PolicyIncompatible {
+        root: PathBuf,
+        detail: String,
+        flag: String,
+    },
+
+    /// Index metadata has a different schema version than this binary.
+    #[error(
+        "index for {} has incompatible schema version {} (expected {}); run 'seek index rebuild {}'",
+        .root.display(),
+        .found,
+        .expected,
+        .root.display()
+    )]
+    IncompatibleIndex {
+        root: PathBuf,
+        found: u32,
+        expected: u32,
+    },
+
+    /// Another writer holds the root or registry lock past the timeout.
+    #[error(
+        "index busy for {}: {} (run 'seek daemon stop' if the daemon is updating it)",
+        .root.display(),
+        .message
+    )]
+    IndexBusy { root: PathBuf, message: String },
+
+    /// `index status|remove|rebuild` selector did not resolve to an enrolled root.
+    #[error("root is not enrolled: {}", .path.display())]
+    RootNotEnrolled { path: PathBuf },
+
+    /// Corrupt registry / index bytes detected while reading.
+    #[error("corrupt index: {0}")]
+    IndexCorrupt(String),
+
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 

@@ -1244,10 +1244,12 @@ fn double_dash_escapes_subcommand_words_and_hyphens() {
     let out = repo.run(&["-search", "."]);
     assert_eq!(code(&out), 2);
 
-    // Subcommand words without the escape still select the subcommands.
+    // Subcommand words without the escape still select the subcommands
+    // (WP2: `index list` is implemented and lists an empty registry).
     let out = repo.run(&["index", "list"]);
-    assert_eq!(code(&out), 2);
-    assert!(stderr(&out).contains("seek index is not implemented yet"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("ID"));
+    assert_eq!(stderr(&out), "");
 }
 
 #[test]
@@ -1255,21 +1257,10 @@ fn stage_stubs_error_with_exit_code_2() {
     let repo = TempRepo::new();
     repo.write("a.txt", "needle\n");
 
+    // WP2 implements index/fuzzy/global/indexed; WP3 (daemon) and WP4 (TUI)
+    // remain stubs.
     let cases: &[(&[&str], &str)] = &[
-        (&["needle", "--mode", "indexed", "."], "not implemented yet"),
-        (&["--global", "needle"], "not implemented yet"),
-        (&["--fuzzy", "needle"], "not implemented yet"),
-        (&["--fuzzy", "--file", "needle"], "not implemented yet"),
         (&["--interactive"], "interactive TUI is not implemented yet"),
-        (&["index", "list"], "seek index is not implemented yet"),
-        (&["index", "add", "."], "seek index is not implemented yet"),
-        (&["index", "status"], "seek index is not implemented yet"),
-        (&["index", "rebuild"], "seek index is not implemented yet"),
-        (
-            &["index", "remove", "."],
-            "seek index is not implemented yet",
-        ),
-        (&["index", "clear"], "seek index is not implemented yet"),
         (&["daemon", "start"], "seek daemon is not implemented yet"),
         (&["daemon", "status"], "seek daemon is not implemented yet"),
         (&["daemon", "stop"], "seek daemon is not implemented yet"),
@@ -1286,7 +1277,22 @@ fn stage_stubs_error_with_exit_code_2() {
         );
     }
 
-    // `--mode scan` and `--mode auto` behave as a direct scan in WP1.
+    // `--mode indexed` on an unenrolled root is a strict-mode error.
+    let out = repo.run(&["needle", "--mode", "indexed", "."]);
+    assert_eq!(code(&out), 2);
+    assert!(
+        stderr(&out).contains("--mode indexed requires an indexed root"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `--global` with an empty registry finds nothing (exit 1).
+    let out = repo.run(&["--global", "needle"]);
+    assert_eq!(code(&out), 1);
+    assert_eq!(stderr(&out), "");
+
+    // `--mode scan` and `--mode auto` behave as a direct scan when the root
+    // is not enrolled.
     let out = repo.run(&["needle", "--mode", "scan", "."]);
     assert_eq!(code(&out), 0);
     assert!(stdout(&out).contains("a.txt:1:1:needle"));

@@ -94,6 +94,33 @@ impl TempRepo {
     }
 }
 
+/// Set a file's modification time to `secs` seconds in the past (deterministic
+/// non-racy fixtures for reconcile tests).
+pub fn backdate(path: &Path, secs: u64) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open file for backdating");
+    let when = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(secs))
+        .expect("backdate duration");
+    file.set_modified(when).expect("set modified time");
+}
+
+/// Backdate every regular file under `dir` recursively.
+pub fn backdate_tree(dir: &Path, secs: u64) {
+    for entry in fs::read_dir(dir).expect("read dir for backdating") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let file_type = entry.file_type().expect("file type");
+        if file_type.is_dir() {
+            backdate_tree(&path, secs);
+        } else if file_type.is_file() {
+            backdate(&path, secs);
+        }
+    }
+}
+
 /// Probe whether the filesystem containing `dir` distinguishes file-name case.
 ///
 /// Used by tests that need two names differing only in case (case-insensitive

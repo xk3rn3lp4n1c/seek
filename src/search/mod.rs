@@ -1,9 +1,16 @@
-//! Query compilation, search options, the event model and the execution planner.
+//! Query compilation, search options, the event model, the execution planner
+//! and the search engine (architecture §2, §3, §6.2–§6.5, §7).
 //!
-//! Public types here are the contract consumed by the CLI, the output writer,
-//! the indexed engine (WP2), the daemon and the TUI. WP1 implements the direct
-//! scan strategy; `plan` and `Strategy` are the seam where WP2 adds
-//! indexed / `indexed+scan` execution.
+//! Strategies:
+//! - [`Strategy::Scan`] — direct filesystem scan via [`scanner::scan_parallel`]
+//!   (or a path-only walk for fuzzy targets).
+//! - [`Strategy::Index`] with `reconcile == false` — strict snapshot
+//!   (`--mode indexed`, or fuzzy using the path table): trigram/name candidates
+//!   are verified against live bytes; results are reported as `snapshot`.
+//! - [`Strategy::Index`] with `reconcile == true` — `--mode auto`:
+//!   `indexed+scan`. Reconcile metadata first, verify unchanged candidates,
+//!   then live-scan added/changed files. Never reports duplicates and never
+//!   misses unchanged results.
 
 pub mod fuzzy;
 pub mod literal;
@@ -13,25 +20,36 @@ pub mod trigram;
 use std::collections::HashSet;
 use std::fs;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use crossbeam_channel::bounded;
+use rayon::prelude::*;
 
+use self::fuzzy::{FuzzyCandidate, FuzzyQuery, fuzzy_rank};
 use self::literal::LiteralMatcher;
 use self::regex::RegexMatcher;
 use crate::cli::{ColorArg, ModeArg, SearchArgs};
 use crate::config::{AppPaths, FUZZY_DEFAULT_LIMIT, MAX_AUTO_THREADS};
 use crate::daemon;
 use crate::error::{Result, SeekError};
-use crate::policy::FilterConfig;
-use crate::scanner::{self, LimitState, ScanContext, scan_parallel};
-use crate::storage::RootId;
+use crate::indexer::Scope;
+use crate::indexer::reconcile::{self, ReconcileDiff, excluded_doc_ids, removed_dir_ids};
+use crate::policy::{FilterConfig, IndexPolicy, PathFilter};
+use crate::scanner::{
+    self, FileItem, LimitState, ScanContext, SkipReason, SkipReasonOrIo, scan_parallel,
+    search_content,
+};
+use crate::storage::generation::{Generation, OpenOutcome};
+use crate::storage::registry::{EnrolledRoot, Registry};
+use crate::storage::trigrams::Candidates;
+use crate::storage::{RootId, path_to_rel_bytes, rel_bytes_to_path};
 
 // ── Options ─────────────────────────────────────────────────────────────────
 
 /// `--mode` value: requested execution strategy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
     Scan,
@@ -291,6 +309,18 @@ impl SearchOptions {
             threads: self.effective_threads(),
         }
     }
+
+    /// True when the query can be answered by the persistent index (§2.7).
+    ///
+    /// Content queries must be case-sensitive literals of at least 3 bytes;
+    /// name queries are always eligible; fuzzy path queries use the path table.
+    fn index_query_eligible(&self) -> bool {
+        match self.target {
+            Target::Content => !self.regex && !self.ignore_case && self.query.len() >= 3,
+            Target::FileName | Target::DirName => true,
+            Target::FuzzyPath | Target::FuzzyFile | Target::FuzzyDir => true,
+        }
+    }
 }
 
 fn normalize_ext(token: &str) -> Option<String> {
@@ -323,19 +353,24 @@ impl ContentMatcher {
 
 /// Compiled query: opaque form stored by the planner and index lookup.
 #[derive(Clone, Debug)]
-pub struct Query {
-    raw: String,
-    ignore_case: bool,
-    matcher: ContentMatcher,
+pub enum Query {
+    Content {
+        raw: String,
+        ignore_case: bool,
+        regex: bool,
+        matcher: ContentMatcher,
+    },
+    Fuzzy(FuzzyQuery),
 }
 
 impl Query {
     /// Compile a literal content query.
     pub fn literal(needle: &str, ignore_case: bool) -> Result<Self> {
         let matcher = LiteralMatcher::new(needle, ignore_case)?;
-        Ok(Self {
+        Ok(Self::Content {
             raw: needle.to_string(),
             ignore_case,
+            regex: false,
             matcher: ContentMatcher::Literal(matcher),
         })
     }
@@ -343,35 +378,52 @@ impl Query {
     /// Compile a regex content query.
     pub fn regex(pattern: &str, ignore_case: bool) -> Result<Self> {
         let matcher = RegexMatcher::new(pattern, ignore_case)?;
-        Ok(Self {
+        Ok(Self::Content {
             raw: pattern.to_string(),
             ignore_case,
+            regex: true,
             matcher: ContentMatcher::Regex(matcher),
         })
     }
 
-    /// Compile a fuzzy path query. WP1 stub: fuzzy search arrives in WP2.
-    pub fn fuzzy(_needle: &str) -> Result<Self> {
-        Err(SeekError::NotImplemented("fuzzy search"))
+    /// Compile a fuzzy path query.
+    pub fn fuzzy(needle: &str) -> Result<Self> {
+        Ok(Self::Fuzzy(FuzzyQuery::new(needle)?))
     }
 
     pub fn raw(&self) -> &str {
-        &self.raw
+        match self {
+            Self::Content { raw, .. } => raw,
+            Self::Fuzzy(query) => query.raw(),
+        }
     }
 
     /// The literal bytes usable for trigram index lookup: `Some` iff the query
     /// is a case-sensitive literal of at least 3 bytes.
     pub fn indexed_literal(&self) -> Option<&[u8]> {
-        match &self.matcher {
-            ContentMatcher::Literal(_) if !self.ignore_case && self.raw.len() >= 3 => {
-                Some(self.raw.as_bytes())
-            }
+        match self {
+            Self::Content {
+                raw,
+                ignore_case,
+                regex,
+                ..
+            } if !*ignore_case && !*regex && raw.len() >= 3 => Some(raw.as_bytes()),
             _ => None,
         }
     }
 
     pub fn content_matcher(&self) -> &ContentMatcher {
-        &self.matcher
+        match self {
+            Self::Content { matcher, .. } => matcher,
+            Self::Fuzzy(_) => panic!("fuzzy query has no content matcher"),
+        }
+    }
+
+    pub fn fuzzy_query(&self) -> Option<&FuzzyQuery> {
+        match self {
+            Self::Fuzzy(query) => Some(query),
+            Self::Content { .. } => None,
+        }
     }
 }
 
@@ -580,7 +632,7 @@ pub struct DaemonFreshness {
     pub generation: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SkipCounts {
     pub ext: u64,
     pub too_large: u64,
@@ -588,14 +640,14 @@ pub struct SkipCounts {
     pub unreadable: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PruneCounts {
     pub sensitive: u64,
     pub default_dir: u64,
     pub symlink: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReconcileCounts {
     pub changed: u64,
     pub added: u64,
@@ -650,57 +702,358 @@ pub struct RunSummary {
     pub stats: Stats,
 }
 
-// ── Planner (seam for WP2) ──────────────────────────────────────────────────
+// ── Planner (architecture §2.7, §6.3, §6.4) ────────────────────────────────
 
-/// Per-root execution strategy chosen by [`plan`].
+/// Per-root execution strategy chosen by the planner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Strategy {
     Scan,
-    /// Strict snapshot (`reconcile == false`) or `indexed+scan` (`reconcile == true`).
-    /// Constructed by the WP2 planner; kept here so the seam is fixed in WP1.
-    #[allow(dead_code)]
+    /// Strict snapshot (`reconcile == false`) or `indexed+scan`
+    /// (`reconcile == true`).
     Index {
         generation: u64,
         reconcile: bool,
     },
 }
 
-/// Resolve search roots and their execution strategies (architecture §6.3).
-///
-/// WP1: every non-global root resolves to [`Strategy::Scan`]. `--global` and
-/// indexed planning are added in WP2.
-pub(crate) fn plan(opts: &SearchOptions, _paths: &AppPaths) -> Result<Vec<(SearchRoot, Strategy)>> {
-    if opts.global {
-        return Err(SeekError::NotImplemented("--global"));
+/// A resolved search root plus its planned strategy and (when indexed) the
+/// already-opened generation.
+pub(crate) struct PlannedRoot {
+    pub root: SearchRoot,
+    pub scope: Scope,
+    pub strategy: Strategy,
+    pub generation: Option<Generation>,
+}
+
+impl PlannedRoot {
+    fn scan(root: SearchRoot, scope: Scope) -> Self {
+        Self {
+            root,
+            scope,
+            strategy: Strategy::Scan,
+            generation: None,
+        }
     }
-    let default_path = [PathBuf::from(".")];
-    let args: &[PathBuf] = if opts.paths.is_empty() {
-        &default_path
+}
+
+struct PlanResult {
+    roots: Vec<PlannedRoot>,
+    warnings: Vec<String>,
+}
+
+/// Resolve search roots and their execution strategies (architecture §6.3).
+#[allow(dead_code)]
+pub(crate) fn plan(opts: &SearchOptions, paths: &AppPaths) -> Result<Vec<(SearchRoot, Strategy)>> {
+    let planned = plan_detailed(opts, paths)?;
+    Ok(planned
+        .roots
+        .into_iter()
+        .map(|entry| (entry.root, entry.strategy))
+        .collect())
+}
+
+fn plan_detailed(opts: &SearchOptions, paths: &AppPaths) -> Result<PlanResult> {
+    let registry = Registry::load(paths)?;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut search_roots: Vec<(SearchRoot, Scope)> = Vec::new();
+
+    if opts.global {
+        let enrolled = registry.sorted_by_path();
+        let prefixes = compute_root_prefixes(&enrolled);
+        for (entry, prefix) in enrolled.iter().zip(prefixes) {
+            let Some(id) = entry.root_id() else {
+                continue;
+            };
+            let abs = entry.path_buf();
+            search_roots.push((
+                SearchRoot {
+                    abs_path: abs.clone(),
+                    display_prefix: prefix,
+                    root_id: Some(id),
+                    enrolled_root: Some(abs),
+                },
+                Scope::all(),
+            ));
+        }
     } else {
-        &opts.paths
+        let default_path = [PathBuf::from(".")];
+        let args: &[PathBuf] = if opts.paths.is_empty() {
+            &default_path
+        } else {
+            &opts.paths
+        };
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for arg in args {
+            let canonical = fs::canonicalize(arg).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => SeekError::PathNotFound { path: arg.clone() },
+                _ => SeekError::Io {
+                    path: arg.clone(),
+                    source: err,
+                },
+            })?;
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let file_only = fs::metadata(&canonical)
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            let (root_id, enrolled_root, scope) = match registry.enrolled_ancestor(&canonical) {
+                Some(enrolled) => match enrolled.root_id() {
+                    Some(id) => {
+                        let enrolled_path = enrolled.path_buf();
+                        let scope =
+                            crate::indexer::scope_for_path(&enrolled_path, &canonical, file_only);
+                        (Some(id), Some(enrolled_path), scope)
+                    }
+                    None => (None, None, Scope::all()),
+                },
+                None => (None, None, Scope::all()),
+            };
+            search_roots.push((
+                SearchRoot {
+                    abs_path: canonical,
+                    display_prefix: scanner::clean_display_prefix(arg),
+                    root_id,
+                    enrolled_root,
+                },
+                scope,
+            ));
+        }
+    }
+
+    let query_eligible = opts.index_query_eligible();
+    let mut planned: Vec<PlannedRoot> = Vec::with_capacity(search_roots.len());
+    let mut strict_errors: Vec<String> = Vec::new();
+
+    for (root, scope) in search_roots {
+        match opts.mode {
+            SearchMode::Scan => planned.push(PlannedRoot::scan(root, scope)),
+            SearchMode::Indexed => {
+                match plan_strict_root(opts, paths, root, scope, query_eligible) {
+                    Ok(entry) => planned.push(entry),
+                    Err(err) => {
+                        if opts.global {
+                            strict_errors.push(err.to_string());
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            SearchMode::Auto => {
+                let entry =
+                    plan_auto_root(opts, paths, root, scope, query_eligible, &mut warnings)?;
+                planned.push(entry);
+            }
+        }
+    }
+
+    if !strict_errors.is_empty() {
+        return Err(SeekError::Other(strict_errors.join("; ")));
+    }
+    Ok(PlanResult {
+        roots: planned,
+        warnings,
+    })
+}
+
+fn open_outcome_for(paths: &AppPaths, root_id: RootId) -> Result<OpenOutcome> {
+    Generation::open_current(&paths.root_dir(&root_id), root_id)
+}
+
+fn plan_strict_root(
+    opts: &SearchOptions,
+    paths: &AppPaths,
+    root: SearchRoot,
+    scope: Scope,
+    query_eligible: bool,
+) -> Result<PlannedRoot> {
+    let Some(id) = root.root_id else {
+        return Err(SeekError::NotEnrolled {
+            path: root.abs_path.clone(),
+        });
     };
-    let mut roots: Vec<(SearchRoot, Strategy)> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for arg in args {
-        let canonical = fs::canonicalize(arg).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => SeekError::PathNotFound { path: arg.clone() },
-            _ => SeekError::Io {
-                path: arg.clone(),
-                source: err,
-            },
-        })?;
-        if !seen.insert(canonical.clone()) {
+    if !query_eligible {
+        return Err(SeekError::QueryNotEligible);
+    }
+    match open_outcome_for(paths, id)? {
+        OpenOutcome::Valid(generation) => {
+            if let Some((detail, flag)) = policy_incompatibility(&generation.meta.policy, opts) {
+                return Err(SeekError::PolicyIncompatible {
+                    root: root.abs_path.clone(),
+                    detail,
+                    flag,
+                });
+            }
+            let gen_number = generation.generation;
+            Ok(PlannedRoot {
+                root,
+                scope,
+                strategy: Strategy::Index {
+                    generation: gen_number,
+                    reconcile: false,
+                },
+                generation: Some(generation),
+            })
+        }
+        OpenOutcome::Missing => Err(SeekError::IndexUnavailable {
+            root: root.abs_path.clone(),
+            state: "missing a published generation".to_string(),
+        }),
+        OpenOutcome::Corrupt(detail) => Err(SeekError::IndexUnavailable {
+            root: root.abs_path.clone(),
+            state: format!("corrupt ({detail})"),
+        }),
+        OpenOutcome::Incompatible { found, expected } => Err(SeekError::IncompatibleIndex {
+            root: root.abs_path.clone(),
+            found,
+            expected,
+        }),
+    }
+}
+
+fn plan_auto_root(
+    opts: &SearchOptions,
+    paths: &AppPaths,
+    root: SearchRoot,
+    scope: Scope,
+    query_eligible: bool,
+    warnings: &mut Vec<String>,
+) -> Result<PlannedRoot> {
+    let Some(id) = root.root_id else {
+        return Ok(PlannedRoot::scan(root, scope));
+    };
+    if !query_eligible {
+        return Ok(PlannedRoot::scan(root, scope));
+    }
+    match open_outcome_for(paths, id)? {
+        OpenOutcome::Valid(generation) => {
+            let gen_number = generation.generation;
+            let fuzzy = opts.target.is_fuzzy();
+            Ok(PlannedRoot {
+                root,
+                scope,
+                strategy: Strategy::Index {
+                    generation: gen_number,
+                    // Fuzzy auto uses the path table without reconcile (§7).
+                    reconcile: !fuzzy,
+                },
+                generation: Some(generation),
+            })
+        }
+        OpenOutcome::Missing => Ok(PlannedRoot::scan(root, scope)),
+        OpenOutcome::Corrupt(detail) => {
+            warnings.push(format!(
+                "index for {} is corrupt ({detail}); falling back to direct scan",
+                root.abs_path.display()
+            ));
+            Ok(PlannedRoot::scan(root, scope))
+        }
+        OpenOutcome::Incompatible { found, expected } => {
+            warnings.push(format!(
+                "index for {} has incompatible schema version {} (expected {}); falling back to direct scan",
+                root.abs_path.display(),
+                found,
+                expected
+            ));
+            Ok(PlannedRoot::scan(root, scope))
+        }
+    }
+}
+
+/// Strict-indexed subset rule (architecture §6.4).
+///
+/// Returns `(detail, rebuild flag)` when the query's policy is looser than the
+/// index policy (the strict snapshot could miss allowed files).
+fn policy_incompatibility(policy: &IndexPolicy, opts: &SearchOptions) -> Option<(String, String)> {
+    if opts.hidden && !policy.hidden {
+        return Some(("without hidden files".to_string(), "--hidden".to_string()));
+    }
+    if opts.no_ignore && !policy.no_ignore {
+        return Some((
+            "with ignore rules enabled".to_string(),
+            "--no-ignore".to_string(),
+        ));
+    }
+    if opts.include_sensitive && !policy.include_sensitive {
+        return Some((
+            "without sensitive paths".to_string(),
+            "--include-sensitive".to_string(),
+        ));
+    }
+    if opts.follow_links && !policy.follow_links {
+        return Some((
+            "without following symlinks".to_string(),
+            "--follow".to_string(),
+        ));
+    }
+    if opts.max_file_size == 0 && policy.max_file_size != 0 {
+        return Some((
+            format!(
+                "with a maximum file size of {}",
+                crate::config::human_bytes(policy.max_file_size)
+            ),
+            "--max-file-size 0".to_string(),
+        ));
+    }
+    if opts.max_file_size > 0
+        && policy.max_file_size > 0
+        && opts.max_file_size > policy.max_file_size
+    {
+        return Some((
+            format!(
+                "with a smaller maximum file size ({})",
+                crate::config::human_bytes(policy.max_file_size)
+            ),
+            format!("--max-file-size {}", opts.max_file_size),
+        ));
+    }
+    None
+}
+
+/// Display prefixes for `--global`: unique basename, else shortest unique
+/// trailing component sequence, else the full path.
+fn compute_root_prefixes(roots: &[&EnrolledRoot]) -> Vec<String> {
+    let components: Vec<Vec<String>> = roots
+        .iter()
+        .map(|root| {
+            Path::new(&root.path)
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(roots.len());
+    for (index, comps) in components.iter().enumerate() {
+        if comps.is_empty() {
+            out.push(roots[index].path.clone());
             continue;
         }
-        let root = SearchRoot {
-            abs_path: canonical,
-            display_prefix: scanner::clean_display_prefix(arg),
-            root_id: None,
-            enrolled_root: None,
-        };
-        roots.push((root, Strategy::Scan));
+        let mut chosen: Option<String> = None;
+        for k in 1..=comps.len() {
+            let candidate = comps[comps.len() - k..].join("/");
+            let unique = components.iter().enumerate().all(|(other_index, other)| {
+                if other_index == index {
+                    return true;
+                }
+                let other_candidate = if other.len() >= k {
+                    other[other.len() - k..].join("/")
+                } else {
+                    other.join("/")
+                };
+                other_candidate != candidate
+            });
+            if unique {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        out.push(chosen.unwrap_or_else(|| roots[index].path.clone()));
     }
-    Ok(roots)
+    out
 }
 
 // ── Engine ──────────────────────────────────────────────────────────────────
@@ -710,7 +1063,8 @@ pub(crate) fn plan(opts: &SearchOptions, _paths: &AppPaths) -> Result<Vec<(Searc
 pub struct SearchRoot {
     /// Canonical absolute path of the root.
     pub abs_path: PathBuf,
-    /// Display prefix derived from the `PATH` argument (may be empty for `.`).
+    /// Display prefix derived from the `PATH` argument (or the unique global
+    /// root prefix for `--global`).
     pub display_prefix: String,
     /// Enrolled root id when inside an indexed root.
     pub root_id: Option<RootId>,
@@ -718,12 +1072,38 @@ pub struct SearchRoot {
     pub enrolled_root: Option<PathBuf>,
 }
 
-/// Search engine: holds the data paths and a reusable rayon pool (used by
-/// indexed verification and fuzzy scoring in WP2).
+/// Per-root execution result returned by the execution helpers.
+struct RootExec {
+    stats: Stats,
+    results: u64,
+    stopped: bool,
+    strategy: ExecMode,
+    generation: Option<u64>,
+    generation_age_ms: Option<u64>,
+    reconcile: Option<ReconcileCounts>,
+    snapshot_info: Option<SnapshotInfo>,
+}
+
+impl RootExec {
+    fn empty_scan() -> Self {
+        Self {
+            stats: Stats::default(),
+            results: 0,
+            stopped: false,
+            strategy: ExecMode::Scan,
+            generation: None,
+            generation_age_ms: None,
+            reconcile: None,
+            snapshot_info: None,
+        }
+    }
+}
+
+/// Search engine: holds the data paths and a reusable rayon pool.
 pub struct Engine<'a> {
     paths: &'a AppPaths,
-    /// Built once per engine for parallel work in indexed/fuzzy execution.
-    #[allow(dead_code)]
+    /// Built once per engine for parallel indexed verification and fuzzy
+    /// scoring.
     pool: rayon::ThreadPool,
 }
 
@@ -741,23 +1121,19 @@ impl<'a> Engine<'a> {
     pub fn search(&self, opts: &SearchOptions, sink: &mut dyn EventSink) -> Result<RunSummary> {
         let started = Instant::now();
         opts.validate()?;
-        if opts.global {
-            return Err(SeekError::NotImplemented("--global"));
-        }
-        if opts.target.is_fuzzy() {
-            return Err(SeekError::NotImplemented("fuzzy path search"));
-        }
-        if opts.mode == SearchMode::Indexed {
-            return Err(SeekError::NotImplemented("--mode indexed"));
-        }
 
-        // Compile the query before touching the filesystem: invalid regexes fail fast.
+        // Compile the query before touching the filesystem (invalid regexes fail fast).
         let content_query = if opts.target == Target::Content {
             Some(if opts.regex {
                 Query::regex(&opts.query, opts.ignore_case)?
             } else {
                 Query::literal(&opts.query, opts.ignore_case)?
             })
+        } else {
+            None
+        };
+        let fuzzy_query = if opts.target.is_fuzzy() {
+            Some(FuzzyQuery::new(&opts.query)?)
         } else {
             None
         };
@@ -769,60 +1145,180 @@ impl<'a> Engine<'a> {
         };
         let matcher = content_query.as_ref().map(Query::content_matcher);
 
-        let planned = plan(opts, self.paths)?;
+        let planned = plan_detailed(opts, self.paths)?;
         let limit = LimitState::new(opts.limit);
         let mut results = 0u64;
         let mut extra_warnings = 0u64;
         let mut stats = Stats::default();
-        let mut root_outcomes: Vec<RootOutcome> = Vec::with_capacity(planned.len());
+        let mut root_outcomes: Vec<RootOutcome> = Vec::with_capacity(planned.roots.len());
+        let mut snapshot_info: Option<SnapshotInfo> = None;
         let mut stop = false;
 
         if opts.include_sensitive {
-            extra_warnings += 1;
-            let warning = SearchEvent::Warning(WarningEvent {
+            let event = SearchEvent::Warning(WarningEvent {
                 message: crate::policy::INCLUDE_SENSITIVE_WARNING.to_string(),
                 path: None,
             });
-            if sink.on_event(warning).is_break() {
+            extra_warnings += 1;
+            if sink.on_event(event).is_break() {
                 limit.stop();
                 stop = true;
             }
         }
+        for message in &planned.warnings {
+            let event = SearchEvent::Warning(WarningEvent {
+                message: message.clone(),
+                path: None,
+            });
+            extra_warnings += 1;
+            if sink.on_event(event).is_break() {
+                limit.stop();
+                stop = true;
+                break;
+            }
+        }
 
-        for (root, strategy) in planned {
+        // Fuzzy targets are ranked globally across all planned roots.
+        if !stop && opts.target.is_fuzzy() {
+            return self.search_fuzzy(
+                opts,
+                planned.roots,
+                fuzzy_query
+                    .as_ref()
+                    .expect("fuzzy targets compile a FuzzyQuery"),
+                &limit,
+                sink,
+                started,
+                extra_warnings,
+            );
+        }
+
+        for planned_root in planned.roots {
             if stop || limit.reached() || limit.is_cancelled() {
                 break;
             }
-            let outcome = match strategy {
+            let root = planned_root.root;
+            let scope = planned_root.scope;
+            let exec: RootExec = match planned_root.strategy {
                 Strategy::Scan => {
-                    let mut ctx = ScanContext {
-                        matcher,
-                        name_matcher: name_matcher.as_ref(),
-                        sink: &mut *sink,
-                        limit: &limit,
-                    };
-                    scan_parallel(&root, opts, &mut ctx)
+                    if root_is_missing(&root.abs_path) {
+                        let event = SearchEvent::Warning(WarningEvent {
+                            message: format!(
+                                "root '{}' is missing on disk (skipped)",
+                                root.abs_path.display()
+                            ),
+                            path: None,
+                        });
+                        extra_warnings += 1;
+                        if sink.on_event(event).is_break() {
+                            limit.stop();
+                            stop = true;
+                        }
+                        RootExec::empty_scan()
+                    } else {
+                        let mut ctx = ScanContext {
+                            matcher,
+                            name_matcher: name_matcher.as_ref(),
+                            sink: &mut *sink,
+                            limit: &limit,
+                        };
+                        let outcome = scan_parallel(&root, opts, &mut ctx);
+                        RootExec {
+                            stats: outcome.stats,
+                            results: outcome.results,
+                            stopped: outcome.stopped,
+                            strategy: ExecMode::Scan,
+                            generation: None,
+                            generation_age_ms: None,
+                            reconcile: None,
+                            snapshot_info: None,
+                        }
+                    }
                 }
-                Strategy::Index { .. } => {
-                    return Err(SeekError::NotImplemented("indexed execution"));
+                Strategy::Index { reconcile, .. } => {
+                    let generation = planned_root
+                        .generation
+                        .as_ref()
+                        .expect("index strategy carries a loaded generation");
+                    match opts.target {
+                        Target::Content => execute_indexed_content(
+                            &self.pool,
+                            opts,
+                            &root,
+                            &scope,
+                            generation,
+                            reconcile,
+                            matcher.expect("content queries compile a matcher"),
+                            &limit,
+                            &mut *sink,
+                        )?,
+                        Target::FileName | Target::DirName => execute_indexed_names(
+                            opts,
+                            &root,
+                            &scope,
+                            generation,
+                            reconcile,
+                            name_matcher
+                                .as_ref()
+                                .expect("name queries compile a NameMatcher"),
+                            &limit,
+                            &mut *sink,
+                        )?,
+                        Target::FuzzyPath | Target::FuzzyFile | Target::FuzzyDir => {
+                            return Err(SeekError::Other(
+                                "internal error: fuzzy target planned as an index query"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                 }
             };
-            results += outcome.results;
-            merge_stats(&mut stats, &outcome.stats);
+            results += exec.results;
+            merge_stats(&mut stats, &exec.stats);
+            if snapshot_info.is_none()
+                && let Some(info) = exec.snapshot_info
+            {
+                snapshot_info = Some(info);
+            }
             root_outcomes.push(RootOutcome {
                 root_id: root.root_id,
                 path: root.abs_path.clone(),
-                strategy: ExecMode::Scan,
-                generation: None,
-                generation_age_ms: None,
-                reconcile: None,
+                strategy: exec.strategy,
+                generation: exec.generation,
+                generation_age_ms: exec.generation_age_ms,
+                reconcile: exec.reconcile,
             });
-            if outcome.stopped {
+            if exec.stopped {
                 stop = true;
             }
         }
 
         let elapsed = started.elapsed();
+        let any_indexed_scan = root_outcomes
+            .iter()
+            .any(|root| root.strategy == ExecMode::IndexedScan);
+        let any_indexed = root_outcomes
+            .iter()
+            .any(|root| root.strategy == ExecMode::Indexed);
+        let any_scan = root_outcomes
+            .iter()
+            .any(|root| root.strategy == ExecMode::Scan);
+        let mode = if any_indexed_scan {
+            ExecMode::IndexedScan
+        } else if any_indexed {
+            ExecMode::Indexed
+        } else {
+            ExecMode::Scan
+        };
+        let freshness = if mode == ExecMode::Indexed && !any_scan {
+            match snapshot_info {
+                Some(info) => Freshness::Snapshot(info),
+                None => Freshness::Live,
+            }
+        } else {
+            Freshness::Live
+        };
+
         stats.matches = results;
         stats.elapsed = elapsed;
         stats.threads = opts.effective_threads();
@@ -831,8 +1327,8 @@ impl<'a> Engine<'a> {
 
         Ok(RunSummary {
             results,
-            mode: ExecMode::Scan,
-            freshness: Freshness::Live,
+            mode,
+            freshness,
             limit_reached: limit.reached(),
             elapsed,
             roots: root_outcomes,
@@ -869,6 +1365,294 @@ impl<'a> Engine<'a> {
         let summary = self.search(opts, &mut sink)?;
         Ok((sink.events, summary))
     }
+
+    /// Fuzzy execution: collect candidates per root (path table or walk), rank
+    /// globally, then emit the top-N.
+    #[allow(clippy::too_many_arguments)]
+    fn search_fuzzy(
+        &self,
+        opts: &SearchOptions,
+        planned: Vec<PlannedRoot>,
+        fuzzy_query: &FuzzyQuery,
+        limit_state: &LimitState,
+        sink: &mut dyn EventSink,
+        started: Instant,
+        mut extra_warnings: u64,
+    ) -> Result<RunSummary> {
+        let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+        let mut root_outcomes: Vec<RootOutcome> = Vec::new();
+        let mut stats = Stats::default();
+        let mut snapshot_info: Option<SnapshotInfo> = None;
+        let mut stop = false;
+
+        for planned_root in planned {
+            if stop || limit_state.is_cancelled() {
+                break;
+            }
+            let root = planned_root.root;
+            let scope = planned_root.scope;
+            match planned_root.strategy {
+                Strategy::Index { .. } if planned_root.generation.is_some() => {
+                    let generation = planned_root
+                        .generation
+                        .as_ref()
+                        .expect("index strategy carries a loaded generation");
+                    let index_started = Instant::now();
+                    let table_candidates =
+                        fuzzy_candidates_from_table(opts, &root, &scope, generation)?;
+                    stats.elapsed_index += index_started.elapsed();
+                    candidates.extend(table_candidates);
+                    if snapshot_info.is_none() {
+                        snapshot_info = Some(SnapshotInfo {
+                            generation: generation.generation,
+                            built_at_unix_ms: generation.meta.built_at_unix_ms,
+                            age: generation.age(),
+                        });
+                    }
+                    root_outcomes.push(RootOutcome {
+                        root_id: root.root_id,
+                        path: root.abs_path.clone(),
+                        strategy: ExecMode::Indexed,
+                        generation: Some(generation.generation),
+                        generation_age_ms: Some(generation.age_ms()),
+                        reconcile: None,
+                    });
+                }
+                _ => {
+                    if root_is_missing(&root.abs_path) {
+                        let message = format!(
+                            "root '{}' is missing on disk (skipped)",
+                            root.abs_path.display()
+                        );
+                        if !emit_warning(sink, limit_state, &mut extra_warnings, message) {
+                            stop = true;
+                        }
+                        root_outcomes.push(RootOutcome {
+                            root_id: root.root_id,
+                            path: root.abs_path.clone(),
+                            strategy: ExecMode::Scan,
+                            generation: None,
+                            generation_age_ms: None,
+                            reconcile: None,
+                        });
+                        if stop {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (walk_candidates, walk_stats, warnings) =
+                        fuzzy_candidates_from_walk(opts, &root)?;
+                    candidates.extend(walk_candidates);
+                    merge_stats(&mut stats, &walk_stats);
+                    for warning in warnings {
+                        if !emit_warning(sink, limit_state, &mut extra_warnings, warning) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    root_outcomes.push(RootOutcome {
+                        root_id: root.root_id,
+                        path: root.abs_path.clone(),
+                        strategy: ExecMode::Scan,
+                        generation: None,
+                        generation_age_ms: None,
+                        reconcile: None,
+                    });
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let candidate_count = candidates.len() as u64;
+        let mut results = 0u64;
+        let mut selected = 0usize;
+        let mut total_matches = 0usize;
+        if !stop && !limit_state.is_cancelled() {
+            let rank_started = Instant::now();
+            let (hits, total) = fuzzy_rank(&self.pool, fuzzy_query, candidates, opts.limit);
+            stats.elapsed_verify += rank_started.elapsed();
+            total_matches = total;
+            selected = hits.len();
+            stats.sorted_candidates = candidate_count;
+            stats.verified = total as u64;
+            for hit in hits {
+                if limit_state.is_cancelled() {
+                    break;
+                }
+                let candidate = hit.candidate;
+                let path = DisplayPath {
+                    display: candidate.display,
+                    abs: candidate.abs,
+                    root: candidate.root,
+                    root_id: candidate.root_id,
+                };
+                let event = SearchEvent::Fuzzy(FuzzyEvent {
+                    path,
+                    score: hit.score,
+                    positions: hit.positions,
+                    is_dir: candidate.is_dir,
+                });
+                if sink.on_event(event).is_break() {
+                    limit_state.stop();
+                    break;
+                }
+                results += 1;
+            }
+        }
+        let limit_reached = opts.limit > 0 && total_matches > selected;
+
+        let any_indexed = root_outcomes
+            .iter()
+            .any(|root| root.strategy == ExecMode::Indexed);
+        let any_scan = root_outcomes
+            .iter()
+            .any(|root| root.strategy == ExecMode::Scan);
+        let mode = if any_indexed {
+            ExecMode::Indexed
+        } else {
+            ExecMode::Scan
+        };
+        let freshness = if mode == ExecMode::Indexed && !any_scan && !root_outcomes.is_empty() {
+            match snapshot_info {
+                Some(info) => Freshness::Snapshot(info),
+                None => Freshness::Live,
+            }
+        } else {
+            Freshness::Live
+        };
+
+        let elapsed = started.elapsed();
+        stats.matches = results;
+        stats.elapsed = elapsed;
+        stats.threads = opts.effective_threads();
+        stats.limit_reached = limit_reached;
+        stats.warnings += extra_warnings;
+
+        Ok(RunSummary {
+            results,
+            mode,
+            freshness,
+            limit_reached,
+            elapsed,
+            roots: root_outcomes,
+            daemon: daemon::snapshot(self.paths),
+            stats,
+        })
+    }
+}
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+fn root_is_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn emit_warning(
+    sink: &mut dyn EventSink,
+    limit: &LimitState,
+    extra_warnings: &mut u64,
+    message: String,
+) -> bool {
+    *extra_warnings += 1;
+    let event = SearchEvent::Warning(WarningEvent {
+        message,
+        path: None,
+    });
+    if sink.on_event(event).is_break() {
+        limit.stop();
+        return false;
+    }
+    true
+}
+
+/// Emit one result event with `--limit` reservation. Returns `false` when the
+/// caller must stop (limit reached, cancellation, or sink break).
+fn emit_result_event(sink: &mut dyn EventSink, limit: &LimitState, event: SearchEvent) -> bool {
+    if limit.reached() || limit.is_cancelled() {
+        return false;
+    }
+    if !limit.try_reserve() {
+        return false;
+    }
+    if sink.on_event(event).is_break() {
+        limit.stop();
+        return false;
+    }
+    !limit.reached()
+}
+
+fn basename_bytes(rel: &[u8]) -> &[u8] {
+    match rel.iter().rposition(|&byte| byte == b'/') {
+        Some(index) => &rel[index + 1..],
+        None => rel,
+    }
+}
+
+fn basename_str(rel: &[u8]) -> String {
+    String::from_utf8_lossy(basename_bytes(rel)).into_owned()
+}
+
+fn ext_allowed(rel: &[u8], ext: &[String]) -> bool {
+    if ext.is_empty() {
+        return true;
+    }
+    let path = rel_bytes_to_path(rel);
+    scanner::file_ext(&path).is_some_and(|found| ext.iter().any(|allowed| allowed == &found))
+}
+
+fn size_allowed(size: u64, max_file_size: u64) -> bool {
+    max_file_size == 0 || size <= max_file_size
+}
+
+/// Live metadata for a regular file, honouring the symlink policy. `None` when
+/// the path is missing, not a regular file, or a symlink that is not followed.
+fn live_file_metadata(path: &Path, follow_links: bool) -> Option<fs::Metadata> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() {
+        if !follow_links {
+            return None;
+        }
+        let target = fs::metadata(path).ok()?;
+        target.is_file().then_some(target)
+    } else {
+        link_meta.is_file().then_some(link_meta)
+    }
+}
+
+/// True when `path` currently resolves to a directory under the symlink policy.
+fn live_dir_exists(path: &Path, follow_links: bool) -> bool {
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() {
+        if !follow_links {
+            return false;
+        }
+        fs::metadata(path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+    } else {
+        link_meta.is_dir()
+    }
+}
+
+/// Build the display path / absolute path for an enrolled-root-relative path.
+fn indexed_display(
+    root: &SearchRoot,
+    scope: &Scope,
+    enrolled_root: &Path,
+    rel: &[u8],
+) -> DisplayPath {
+    let rel_from_search = scope.strip_for_display(rel);
+    let rel_string = String::from_utf8_lossy(rel_from_search);
+    DisplayPath {
+        display: scanner::join_display(&root.display_prefix, &rel_string),
+        abs: enrolled_root.join(rel_bytes_to_path(rel)),
+        root: root.abs_path.clone(),
+        root_id: root.root_id,
+    }
 }
 
 fn merge_stats(total: &mut Stats, part: &Stats) {
@@ -900,6 +1684,988 @@ fn merge_stats(total: &mut Stats, part: &Stats) {
     total.warnings += part.warnings;
 }
 
+// ── Indexed content execution ───────────────────────────────────────────────
+
+struct FileAtomics {
+    files_searched: AtomicU64,
+    bytes_searched: AtomicU64,
+    verified: AtomicU64,
+    skipped_ext: AtomicU64,
+    skipped_too_large: AtomicU64,
+    skipped_binary: AtomicU64,
+    skipped_unreadable: AtomicU64,
+}
+
+impl Default for FileAtomics {
+    fn default() -> Self {
+        Self {
+            files_searched: AtomicU64::new(0),
+            bytes_searched: AtomicU64::new(0),
+            verified: AtomicU64::new(0),
+            skipped_ext: AtomicU64::new(0),
+            skipped_too_large: AtomicU64::new(0),
+            skipped_binary: AtomicU64::new(0),
+            skipped_unreadable: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FileAtomics {
+    fn record_skip(&self, reason: SkipReason) {
+        let counter = match reason {
+            SkipReason::Ext => &self.skipped_ext,
+            SkipReason::TooLarge => &self.skipped_too_large,
+            SkipReason::Binary => &self.skipped_binary,
+            SkipReason::Unreadable => &self.skipped_unreadable,
+            SkipReason::Sensitive
+            | SkipReason::DefaultDir
+            | SkipReason::Symlink
+            | SkipReason::NonRegular => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_content_target(
+    rel: &[u8],
+    root: &SearchRoot,
+    scope: &Scope,
+    enrolled_root: &Path,
+    opts: &SearchOptions,
+    matcher: &ContentMatcher,
+    source: EventSource,
+    count_verified: bool,
+    atomics: &FileAtomics,
+) -> Option<Vec<SearchEvent>> {
+    let abs = enrolled_root.join(rel_bytes_to_path(rel));
+    let display_path = indexed_display(root, scope, enrolled_root, rel);
+    let link_meta = match fs::symlink_metadata(&abs) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
+            return Some(vec![SearchEvent::Warning(WarningEvent {
+                message: format!("cannot read {}: {err}", display_path.display),
+                path: Some(abs),
+            })]);
+        }
+    };
+    let metadata = if link_meta.file_type().is_symlink() {
+        if !opts.follow_links {
+            return None;
+        }
+        match fs::metadata(&abs) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
+                return Some(vec![SearchEvent::Warning(WarningEvent {
+                    message: format!("cannot read {}: {err}", display_path.display),
+                    path: Some(abs),
+                })]);
+            }
+        }
+    } else {
+        link_meta
+    };
+    if !metadata.is_file() {
+        return None;
+    }
+    match scanner::read_candidate(&abs, opts.max_file_size) {
+        Err(SkipReasonOrIo::Skip(reason)) => {
+            atomics.record_skip(reason);
+            None
+        }
+        Err(SkipReasonOrIo::Io(err)) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return None;
+            }
+            atomics.skipped_unreadable.fetch_add(1, Ordering::Relaxed);
+            Some(vec![SearchEvent::Warning(WarningEvent {
+                message: format!("cannot read {}: {err}", display_path.display),
+                path: Some(abs),
+            })])
+        }
+        Ok(content) => {
+            atomics.files_searched.fetch_add(1, Ordering::Relaxed);
+            atomics
+                .bytes_searched
+                .fetch_add(content.bytes.len() as u64, Ordering::Relaxed);
+            if count_verified {
+                atomics.verified.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut events: Vec<SearchEvent> = Vec::new();
+            let _ = search_content(&content.bytes, matcher, opts.context, &mut |item| {
+                match item {
+                    FileItem::GroupStart => events.push(SearchEvent::GroupStart),
+                    FileItem::Match {
+                        line,
+                        col,
+                        ranges,
+                        line_bytes,
+                    } => events.push(SearchEvent::Match(MatchEvent {
+                        path: display_path.clone(),
+                        line,
+                        col,
+                        ranges: ranges.to_vec(),
+                        line_bytes: line_bytes.to_vec(),
+                        source,
+                    })),
+                    FileItem::Context { line, bytes } => {
+                        events.push(SearchEvent::Context(ContextEvent {
+                            path: display_path.clone(),
+                            line,
+                            bytes: bytes.to_vec(),
+                        }))
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            if events.is_empty() {
+                None
+            } else {
+                Some(events)
+            }
+        }
+    }
+}
+
+/// Verify/scan a list of enrolled-root-relative files in parallel, streaming
+/// events through a bounded channel to the calling thread (which owns the
+/// sink and the `--limit` budget).
+#[allow(clippy::too_many_arguments)]
+fn run_file_targets(
+    pool: &rayon::ThreadPool,
+    targets: &[Vec<u8>],
+    root: &SearchRoot,
+    scope: &Scope,
+    enrolled_root: &Path,
+    opts: &SearchOptions,
+    matcher: &ContentMatcher,
+    source: EventSource,
+    count_verified: bool,
+    limit: &LimitState,
+    sink: &mut dyn EventSink,
+    stats: &mut Stats,
+) -> (u64, bool) {
+    if targets.is_empty() {
+        return (0, false);
+    }
+    let threads = pool.current_num_threads().max(1);
+    let (tx, rx) = bounded::<Vec<SearchEvent>>((threads * 2).max(2));
+    let atomics = FileAtomics::default();
+    let mut results = 0u64;
+    let mut warnings = 0u64;
+    let mut stopped = false;
+
+    std::thread::scope(|thread_scope| {
+        let atomics_ref = &atomics;
+        let sender = tx;
+        let handle = thread_scope.spawn(move || {
+            pool.install(|| {
+                targets.par_iter().for_each_with(sender, |tx, rel| {
+                    if limit.reached() || limit.is_cancelled() {
+                        return;
+                    }
+                    let events = process_content_target(
+                        rel,
+                        root,
+                        scope,
+                        enrolled_root,
+                        opts,
+                        matcher,
+                        source,
+                        count_verified,
+                        atomics_ref,
+                    );
+                    if let Some(events) = events
+                        && tx.send(events).is_err()
+                    {
+                        limit.stop();
+                    }
+                });
+            });
+        });
+
+        while let Ok(batch) = rx.recv() {
+            for event in batch {
+                let is_result = matches!(
+                    event,
+                    SearchEvent::Match(_)
+                        | SearchEvent::File(_)
+                        | SearchEvent::Dir(_)
+                        | SearchEvent::Fuzzy(_)
+                );
+                if is_result {
+                    if limit.reached() || limit.is_cancelled() {
+                        limit.stop();
+                        stopped = true;
+                        break;
+                    }
+                    if !limit.try_reserve() {
+                        stopped = true;
+                        break;
+                    }
+                    if sink.on_event(event).is_break() {
+                        limit.stop();
+                        stopped = true;
+                        break;
+                    }
+                    results += 1;
+                    if limit.reached() {
+                        stopped = true;
+                        break;
+                    }
+                } else if matches!(event, SearchEvent::Warning(_)) {
+                    warnings += 1;
+                    if sink.on_event(event).is_break() {
+                        limit.stop();
+                        stopped = true;
+                        break;
+                    }
+                } else {
+                    if limit.reached() || limit.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                    if sink.on_event(event).is_break() {
+                        limit.stop();
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        drop(rx);
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    });
+
+    stats.files_searched += atomics.files_searched.load(Ordering::Relaxed);
+    stats.bytes_searched += atomics.bytes_searched.load(Ordering::Relaxed);
+    if count_verified {
+        stats.verified += atomics.verified.load(Ordering::Relaxed);
+    }
+    stats.skipped.ext += atomics.skipped_ext.load(Ordering::Relaxed);
+    stats.skipped.too_large += atomics.skipped_too_large.load(Ordering::Relaxed);
+    stats.skipped.binary += atomics.skipped_binary.load(Ordering::Relaxed);
+    stats.skipped.unreadable += atomics.skipped_unreadable.load(Ordering::Relaxed);
+    stats.warnings += warnings;
+    (results, stopped)
+}
+
+fn reconcile_for_query(
+    opts: &SearchOptions,
+    scope: &Scope,
+    generation: &Generation,
+    enrolled_root: &Path,
+) -> Result<ReconcileDiff> {
+    // `--ext` only narrows which files the query reports; it does not change
+    // file identity, so reconcile runs without it and we filter ext per file.
+    let mut cfg = opts.filter_config();
+    cfg.ext.clear();
+    reconcile::reconcile(
+        generation,
+        enrolled_root,
+        scope,
+        &cfg,
+        opts.effective_threads(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_indexed_content(
+    pool: &rayon::ThreadPool,
+    opts: &SearchOptions,
+    root: &SearchRoot,
+    scope: &Scope,
+    generation: &Generation,
+    reconcile_flag: bool,
+    matcher: &ContentMatcher,
+    limit: &LimitState,
+    sink: &mut dyn EventSink,
+) -> Result<RootExec> {
+    let enrolled_root = root.enrolled_root.as_deref().ok_or_else(|| {
+        SeekError::Other("internal error: indexed root without enrolled path".to_string())
+    })?;
+    let mut stats = Stats::default();
+    let mut stopped = false;
+    if reconcile_flag && root_is_missing(&root.abs_path) {
+        let event = SearchEvent::Warning(WarningEvent {
+            message: format!(
+                "root '{}' is missing on disk (skipped)",
+                root.abs_path.display()
+            ),
+            path: None,
+        });
+        stats.warnings += 1;
+        if sink.on_event(event).is_break() {
+            limit.stop();
+            stopped = true;
+        }
+    }
+
+    let diff = if reconcile_flag {
+        let walk_started = Instant::now();
+        let diff = reconcile_for_query(opts, scope, generation, enrolled_root)?;
+        stats.elapsed_walk = walk_started.elapsed();
+        stats.files_visited = diff.files_visited;
+        stats.dirs_visited = diff.dirs_visited;
+        stats.skipped = diff.skipped;
+        stats.pruned = diff.pruned;
+        stats.reconcile = Some(diff.counts);
+        Some(diff)
+    } else {
+        None
+    };
+
+    let index_started = Instant::now();
+    let tris = trigram::query_trigrams(opts.query.as_bytes());
+    let found = match generation
+        .trigrams
+        .candidates(&tris, trigram::MAX_CANDIDATES)
+    {
+        Ok(found) => found,
+        Err(err @ SeekError::IndexCorrupt(_)) => {
+            // Corrupt postings can surface lazily during a query (headers were
+            // validated at open). Auto falls back to a live scan; strict errors.
+            if reconcile_flag {
+                let message = format!(
+                    "index for {} is corrupt ({err}); falling back to direct scan",
+                    root.abs_path.display()
+                );
+                let event = SearchEvent::Warning(WarningEvent {
+                    message,
+                    path: None,
+                });
+                if sink.on_event(event).is_break() {
+                    limit.stop();
+                    stopped = true;
+                }
+                if !stopped && !limit.reached() && !limit.is_cancelled() {
+                    let mut ctx = ScanContext {
+                        matcher: Some(matcher),
+                        name_matcher: None,
+                        sink: &mut *sink,
+                        limit,
+                    };
+                    let outcome = scan_parallel(root, opts, &mut ctx);
+                    let mut outcome_stats = outcome.stats;
+                    outcome_stats.warnings += 1;
+                    return Ok(RootExec {
+                        stats: outcome_stats,
+                        results: outcome.results,
+                        stopped: outcome.stopped,
+                        strategy: ExecMode::Scan,
+                        generation: None,
+                        generation_age_ms: None,
+                        reconcile: None,
+                        snapshot_info: None,
+                    });
+                }
+                let mut exec = RootExec::empty_scan();
+                exec.stats.warnings = 1;
+                return Ok(exec);
+            }
+            return Err(SeekError::IndexUnavailable {
+                root: root.abs_path.clone(),
+                state: format!("corrupt ({err})"),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let doc_ids: Vec<u32> = match found {
+        Candidates::Empty => Vec::new(),
+        Candidates::Docs(ids) => ids,
+        Candidates::TooMany { smallest } => {
+            if reconcile_flag {
+                // Safety valve: too many postings for the index; fall back to a
+                // live scan for this root.
+                let mut ctx = ScanContext {
+                    matcher: Some(matcher),
+                    name_matcher: None,
+                    sink: &mut *sink,
+                    limit,
+                };
+                let outcome = scan_parallel(root, opts, &mut ctx);
+                return Ok(RootExec {
+                    stats: outcome.stats,
+                    results: outcome.results,
+                    stopped: outcome.stopped,
+                    strategy: ExecMode::Scan,
+                    generation: None,
+                    generation_age_ms: None,
+                    reconcile: None,
+                    snapshot_info: None,
+                });
+            }
+            return Err(SeekError::Other(format!(
+                "query is too common for the trigram index (smallest posting list has {smallest} documents); use --mode scan or --mode auto"
+            )));
+        }
+    };
+    let excluded: HashSet<u32> = diff.as_ref().map(excluded_doc_ids).unwrap_or_default();
+    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let mut targets: Vec<Vec<u8>> = Vec::new();
+    for doc in doc_ids {
+        let rel = generation.files.doc_path(doc);
+        if !scope.contains_path(rel) {
+            continue;
+        }
+        if excluded.contains(&doc) {
+            continue;
+        }
+        if !ext_allowed(rel, &opts.ext) {
+            continue;
+        }
+        if !size_allowed(generation.files.meta(doc).size, opts.max_file_size) {
+            continue;
+        }
+        if !filter.allows(&rel_bytes_to_path(rel), false) {
+            continue;
+        }
+        targets.push(rel.to_vec());
+    }
+    stats.sorted_candidates = targets.len() as u64;
+    stats.elapsed_index = index_started.elapsed();
+
+    let verify_started = Instant::now();
+    let (verify_results, verify_stopped) = if stopped {
+        (0, true)
+    } else {
+        run_file_targets(
+            pool,
+            &targets,
+            root,
+            scope,
+            enrolled_root,
+            opts,
+            matcher,
+            EventSource::Index,
+            true,
+            limit,
+            sink,
+            &mut stats,
+        )
+    };
+    let mut results = verify_results;
+    stopped = verify_stopped;
+    stats.elapsed_verify = verify_started.elapsed();
+
+    if let Some(diff) = &diff
+        && !stopped
+        && !limit.reached()
+        && !limit.is_cancelled()
+    {
+        let scan_started = Instant::now();
+        let mut live_targets: Vec<Vec<u8>> = Vec::new();
+        for id in &diff.changed {
+            let rel = generation.files.doc_path(*id);
+            if ext_allowed(rel, &opts.ext) {
+                live_targets.push(rel.to_vec());
+            }
+        }
+        for entry in &diff.added {
+            if ext_allowed(&entry.rel_path, &opts.ext) {
+                live_targets.push(entry.rel_path.clone());
+            }
+        }
+        live_targets.sort();
+        live_targets.dedup();
+        let (live_results, live_stopped) = run_file_targets(
+            pool,
+            &live_targets,
+            root,
+            scope,
+            enrolled_root,
+            opts,
+            matcher,
+            EventSource::Scan,
+            false,
+            limit,
+            sink,
+            &mut stats,
+        );
+        results += live_results;
+        stopped = live_stopped;
+        stats.elapsed_scan = scan_started.elapsed();
+    }
+
+    stats.matches = results;
+    let snapshot_info = Some(SnapshotInfo {
+        generation: generation.generation,
+        built_at_unix_ms: generation.meta.built_at_unix_ms,
+        age: generation.age(),
+    });
+    Ok(RootExec {
+        stats,
+        results,
+        stopped,
+        strategy: if reconcile_flag {
+            ExecMode::IndexedScan
+        } else {
+            ExecMode::Indexed
+        },
+        generation: Some(generation.generation),
+        generation_age_ms: Some(generation.age_ms()),
+        reconcile: diff.as_ref().map(|d| d.counts),
+        snapshot_info: if reconcile_flag { None } else { snapshot_info },
+    })
+}
+
+// ── Indexed name execution (`--file` / `--dir`) ─────────────────────────────
+
+fn name_matches_rel(name_matcher: &NameMatcher, rel: &[u8]) -> bool {
+    name_matcher.is_match(&basename_str(rel))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_indexed_names(
+    opts: &SearchOptions,
+    root: &SearchRoot,
+    scope: &Scope,
+    generation: &Generation,
+    reconcile_flag: bool,
+    name_matcher: &NameMatcher,
+    limit: &LimitState,
+    sink: &mut dyn EventSink,
+) -> Result<RootExec> {
+    let enrolled_root = root.enrolled_root.as_deref().ok_or_else(|| {
+        SeekError::Other("internal error: indexed root without enrolled path".to_string())
+    })?;
+    let mut stats = Stats::default();
+    let mut results = 0u64;
+    let mut stopped = false;
+    if reconcile_flag && root_is_missing(&root.abs_path) {
+        let event = SearchEvent::Warning(WarningEvent {
+            message: format!(
+                "root '{}' is missing on disk (skipped)",
+                root.abs_path.display()
+            ),
+            path: None,
+        });
+        stats.warnings += 1;
+        if sink.on_event(event).is_break() {
+            limit.stop();
+            stopped = true;
+        }
+    }
+
+    let diff = if reconcile_flag {
+        let walk_started = Instant::now();
+        let diff = reconcile_for_query(opts, scope, generation, enrolled_root)?;
+        stats.elapsed_walk = walk_started.elapsed();
+        stats.files_visited = diff.files_visited;
+        stats.dirs_visited = diff.dirs_visited;
+        stats.skipped = diff.skipped;
+        stats.pruned = diff.pruned;
+        stats.reconcile = Some(diff.counts);
+        Some(diff)
+    } else {
+        None
+    };
+    let excluded: HashSet<u32> = diff.as_ref().map(excluded_doc_ids).unwrap_or_default();
+    let removed_dirs: HashSet<u32> = diff.as_ref().map(removed_dir_ids).unwrap_or_default();
+    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let scope_bytes = &scope.rel_path;
+
+    let index_started = Instant::now();
+    let mut index_hits = 0u64;
+    let mut index_emitted = 0u64;
+    match opts.target {
+        Target::FileName => {
+            for doc in generation.files.doc_range_for_scope_bytes(scope_bytes) {
+                if stopped || limit.reached() || limit.is_cancelled() {
+                    break;
+                }
+                let rel = generation.files.doc_path(doc);
+                if !scope.contains_path(rel) || excluded.contains(&doc) {
+                    continue;
+                }
+                if !ext_allowed(rel, &opts.ext) {
+                    continue;
+                }
+                let meta = generation.files.meta(doc);
+                if !size_allowed(meta.size, opts.max_file_size) {
+                    continue;
+                }
+                if !filter.allows(&rel_bytes_to_path(rel), false) {
+                    continue;
+                }
+                if !name_matches_rel(name_matcher, rel) {
+                    continue;
+                }
+                // Verify the hit against the live filesystem so the snapshot never
+                // returns deleted files or stale metadata (fresh files may still be
+                // missing until a rebuild/reconcile).
+                let abs = enrolled_root.join(rel_bytes_to_path(rel));
+                let Some(live_meta) = live_file_metadata(&abs, opts.follow_links) else {
+                    continue;
+                };
+                if !size_allowed(live_meta.len(), opts.max_file_size) {
+                    continue;
+                }
+                index_hits += 1;
+                let event = SearchEvent::File(FileEvent {
+                    path: indexed_display(root, scope, enrolled_root, rel),
+                    size: live_meta.len(),
+                    mtime_ms: scanner::mtime_ns(&live_meta).div_euclid(1_000_000),
+                    ext: scanner::file_ext(&rel_bytes_to_path(rel)),
+                    source: EventSource::Index,
+                });
+                if !emit_result_event(sink, limit, event) {
+                    stopped = true;
+                    break;
+                }
+                index_emitted += 1;
+                results += 1;
+            }
+        }
+        Target::DirName => {
+            for dir in generation.files.dir_range_for_scope_bytes(scope_bytes) {
+                if stopped || limit.reached() || limit.is_cancelled() {
+                    break;
+                }
+                let rel = generation.files.dir_path(dir);
+                if !scope.contains_dir(rel) || removed_dirs.contains(&dir) {
+                    continue;
+                }
+                if !filter.allows(&rel_bytes_to_path(rel), true) {
+                    continue;
+                }
+                if !name_matches_rel(name_matcher, rel) {
+                    continue;
+                }
+                let abs = enrolled_root.join(rel_bytes_to_path(rel));
+                if !live_dir_exists(&abs, opts.follow_links) {
+                    continue;
+                }
+                index_hits += 1;
+                let event = SearchEvent::Dir(DirEvent {
+                    path: indexed_display(root, scope, enrolled_root, rel),
+                    source: EventSource::Index,
+                });
+                if !emit_result_event(sink, limit, event) {
+                    stopped = true;
+                    break;
+                }
+                index_emitted += 1;
+                results += 1;
+            }
+        }
+        _ => {}
+    }
+    stats.elapsed_index = index_started.elapsed();
+    stats.sorted_candidates = index_hits;
+    stats.verified = index_emitted;
+
+    if let Some(diff) = &diff
+        && !stopped
+        && !limit.reached()
+        && !limit.is_cancelled()
+    {
+        let scan_started = Instant::now();
+        match opts.target {
+            Target::FileName => {
+                let mut live_targets: Vec<Vec<u8>> = Vec::new();
+                for id in &diff.changed {
+                    let rel = generation.files.doc_path(*id);
+                    if ext_allowed(rel, &opts.ext) {
+                        live_targets.push(rel.to_vec());
+                    }
+                }
+                for entry in &diff.added {
+                    if ext_allowed(&entry.rel_path, &opts.ext) {
+                        live_targets.push(entry.rel_path.clone());
+                    }
+                }
+                live_targets.sort();
+                live_targets.dedup();
+                for rel in live_targets {
+                    if stopped || limit.reached() || limit.is_cancelled() {
+                        break;
+                    }
+                    if !name_matches_rel(name_matcher, &rel) {
+                        continue;
+                    }
+                    let abs = enrolled_root.join(rel_bytes_to_path(&rel));
+                    let metadata = match fs::metadata(&abs) {
+                        Ok(metadata) if metadata.is_file() => metadata,
+                        _ => continue,
+                    };
+                    if !size_allowed(metadata.len(), opts.max_file_size) {
+                        continue;
+                    }
+                    let event = SearchEvent::File(FileEvent {
+                        path: indexed_display(root, scope, enrolled_root, &rel),
+                        size: metadata.len(),
+                        mtime_ms: scanner::mtime_ns(&metadata).div_euclid(1_000_000),
+                        ext: scanner::file_ext(&abs),
+                        source: EventSource::Scan,
+                    });
+                    if !emit_result_event(sink, limit, event) {
+                        stopped = true;
+                        break;
+                    }
+                    results += 1;
+                }
+            }
+            Target::DirName => {
+                for entry in &diff.added_dirs {
+                    if stopped || limit.reached() || limit.is_cancelled() {
+                        break;
+                    }
+                    if !name_matches_rel(name_matcher, &entry.rel_path) {
+                        continue;
+                    }
+                    let event = SearchEvent::Dir(DirEvent {
+                        path: indexed_display(root, scope, enrolled_root, &entry.rel_path),
+                        source: EventSource::Scan,
+                    });
+                    if !emit_result_event(sink, limit, event) {
+                        stopped = true;
+                        break;
+                    }
+                    results += 1;
+                }
+            }
+            _ => {}
+        }
+        stats.elapsed_scan = scan_started.elapsed();
+    }
+
+    stats.matches = results;
+    let snapshot_info = Some(SnapshotInfo {
+        generation: generation.generation,
+        built_at_unix_ms: generation.meta.built_at_unix_ms,
+        age: generation.age(),
+    });
+    Ok(RootExec {
+        stats,
+        results,
+        stopped,
+        strategy: if reconcile_flag {
+            ExecMode::IndexedScan
+        } else {
+            ExecMode::Indexed
+        },
+        generation: Some(generation.generation),
+        generation_age_ms: Some(generation.age_ms()),
+        reconcile: diff.as_ref().map(|d| d.counts),
+        snapshot_info: if reconcile_flag { None } else { snapshot_info },
+    })
+}
+
+// ── Fuzzy candidate collection ──────────────────────────────────────────────
+
+fn make_fuzzy_candidate(
+    target: Target,
+    root: &SearchRoot,
+    abs: PathBuf,
+    display_rel: &[u8],
+    basename_rel: &[u8],
+    is_dir: bool,
+) -> FuzzyCandidate {
+    let display =
+        scanner::join_display(&root.display_prefix, &String::from_utf8_lossy(display_rel));
+    let (haystack, position_offset) = match target {
+        Target::FuzzyPath => (display.clone(), 0u32),
+        _ => {
+            let raw_base = basename_bytes(basename_rel);
+            let base = if raw_base.is_empty() {
+                display.rsplit('/').next().unwrap_or("").to_string()
+            } else {
+                String::from_utf8_lossy(raw_base).into_owned()
+            };
+            let start = display.rfind('/').map_or(0, |index| index + 1);
+            let offset = display[..start].chars().count() as u32;
+            (base, offset)
+        }
+    };
+    FuzzyCandidate {
+        haystack,
+        display,
+        abs,
+        root: root.abs_path.clone(),
+        root_id: root.root_id,
+        is_dir,
+        position_offset,
+    }
+}
+
+fn fuzzy_candidates_from_table(
+    opts: &SearchOptions,
+    root: &SearchRoot,
+    scope: &Scope,
+    generation: &Generation,
+) -> Result<Vec<FuzzyCandidate>> {
+    let enrolled_root = root.enrolled_root.as_deref().ok_or_else(|| {
+        SeekError::Other("internal error: indexed root without enrolled path".to_string())
+    })?;
+    let scope_bytes = &scope.rel_path;
+    let mut filter = PathFilter::new(enrolled_root, &opts.filter_config())?;
+    let mut out: Vec<FuzzyCandidate> = Vec::new();
+    let want_files = matches!(opts.target, Target::FuzzyPath | Target::FuzzyFile);
+    let want_dirs = matches!(opts.target, Target::FuzzyPath | Target::FuzzyDir);
+
+    if want_files {
+        for doc in generation.files.doc_range_for_scope_bytes(scope_bytes) {
+            let rel = generation.files.doc_path(doc);
+            if !scope.contains_path(rel) {
+                continue;
+            }
+            if !ext_allowed(rel, &opts.ext) {
+                continue;
+            }
+            if !size_allowed(generation.files.meta(doc).size, opts.max_file_size) {
+                continue;
+            }
+            if !filter.allows(&rel_bytes_to_path(rel), false) {
+                continue;
+            }
+            let display_rel = scope.strip_for_display(rel);
+            let abs = enrolled_root.join(rel_bytes_to_path(rel));
+            out.push(make_fuzzy_candidate(
+                opts.target,
+                root,
+                abs,
+                display_rel,
+                rel,
+                false,
+            ));
+        }
+    }
+    if want_dirs {
+        for dir in generation.files.dir_range_for_scope_bytes(scope_bytes) {
+            let rel = generation.files.dir_path(dir);
+            if !scope.contains_dir(rel) {
+                continue;
+            }
+            if !filter.allows(&rel_bytes_to_path(rel), true) {
+                continue;
+            }
+            let display_rel = scope.strip_for_display(rel);
+            let abs = enrolled_root.join(rel_bytes_to_path(rel));
+            out.push(make_fuzzy_candidate(
+                opts.target,
+                root,
+                abs,
+                display_rel,
+                rel,
+                true,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn fuzzy_candidates_from_walk(
+    opts: &SearchOptions,
+    root: &SearchRoot,
+) -> Result<(Vec<FuzzyCandidate>, Stats, Vec<String>)> {
+    let walk_started = Instant::now();
+    let cfg = opts.filter_config();
+    let (builder, counters) = scanner::walk_builder_counted(&root.abs_path, &cfg);
+    let want_files = matches!(opts.target, Target::FuzzyPath | Target::FuzzyFile);
+    let want_dirs = matches!(opts.target, Target::FuzzyPath | Target::FuzzyDir);
+    let mut stats = Stats::default();
+    let mut candidates: Vec<FuzzyCandidate> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut skipped = counters.skipped();
+    let mut pruned = counters.pruned();
+    let mut manual_pruned = crate::search::PruneCounts::default();
+
+    for result in builder.build() {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(err) => {
+                warnings.push(err.to_string());
+                continue;
+            }
+        };
+        let depth = entry.depth();
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if depth == 0 {
+                continue;
+            }
+            stats.dirs_visited += 1;
+            if want_dirs && let Ok(rel_path) = entry.path().strip_prefix(&root.abs_path) {
+                let rel = path_to_rel_bytes(rel_path);
+                if !rel.is_empty() {
+                    candidates.push(make_fuzzy_candidate(
+                        opts.target,
+                        root,
+                        entry.path().to_path_buf(),
+                        &rel,
+                        &rel,
+                        true,
+                    ));
+                }
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if depth == 0
+            && let Some(reason) = scanner::classify_entry(&entry, &cfg)
+        {
+            record_manual_skip(&mut skipped, &mut manual_pruned, reason);
+            continue;
+        }
+        stats.files_visited += 1;
+        if want_files {
+            let rel = entry
+                .path()
+                .strip_prefix(&root.abs_path)
+                .map(path_to_rel_bytes)
+                .unwrap_or_default();
+            candidates.push(make_fuzzy_candidate(
+                opts.target,
+                root,
+                entry.path().to_path_buf(),
+                &rel,
+                &rel,
+                false,
+            ));
+        }
+    }
+    skipped.ext += 0;
+    pruned.sensitive += manual_pruned.sensitive;
+    pruned.default_dir += manual_pruned.default_dir;
+    pruned.symlink += manual_pruned.symlink;
+    stats.skipped = skipped;
+    stats.pruned = pruned;
+    stats.elapsed_walk = walk_started.elapsed();
+    Ok((candidates, stats, warnings))
+}
+
+fn record_manual_skip(
+    skipped: &mut SkipCounts,
+    pruned: &mut crate::search::PruneCounts,
+    reason: SkipReason,
+) {
+    match reason {
+        SkipReason::Sensitive => pruned.sensitive += 1,
+        SkipReason::DefaultDir => pruned.default_dir += 1,
+        SkipReason::Symlink => pruned.symlink += 1,
+        SkipReason::Ext => skipped.ext += 1,
+        SkipReason::TooLarge => skipped.too_large += 1,
+        SkipReason::Binary => skipped.binary += 1,
+        SkipReason::Unreadable => skipped.unreadable += 1,
+        SkipReason::NonRegular => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,7 +2678,11 @@ mod tests {
         assert_eq!(Query::literal("ab", false).unwrap().indexed_literal(), None);
         assert_eq!(Query::literal("abc", true).unwrap().indexed_literal(), None);
         assert_eq!(Query::regex("abc", false).unwrap().indexed_literal(), None);
-        assert!(Query::fuzzy("abc").is_err());
+        let fuzzy = Query::fuzzy("abc").unwrap();
+        assert_eq!(fuzzy.indexed_literal(), None);
+        assert!(fuzzy.fuzzy_query().is_some());
+        assert!(Query::fuzzy("").is_err());
+        assert!(Query::fuzzy("a\nb").is_err());
     }
 
     #[test]
@@ -1069,5 +2839,95 @@ mod tests {
             "\"indexed\""
         );
         assert_eq!(ExecMode::IndexedScan.as_str(), "indexed+scan");
+    }
+
+    #[test]
+    fn policy_subset_checks() {
+        let policy = IndexPolicy::default();
+        let mut opts = SearchOptions {
+            query: "needle".to_string(),
+            target: Target::Content,
+            regex: false,
+            ignore_case: false,
+            paths: vec![PathBuf::from(".")],
+            global: false,
+            ext: Vec::new(),
+            hidden: false,
+            no_ignore: false,
+            include_sensitive: false,
+            follow_links: false,
+            max_file_size: 4 * 1024 * 1024,
+            threads: 1,
+            limit: 0,
+            context: 0,
+            mode: SearchMode::Indexed,
+            json: false,
+            color: ColorMode::Never,
+            stats: false,
+        };
+        assert!(policy_incompatibility(&policy, &opts).is_none());
+        // Stricter query policy is fine.
+        opts.max_file_size = 1024;
+        assert!(policy_incompatibility(&policy, &opts).is_none());
+        opts.ext = vec!["rs".to_string()];
+        assert!(policy_incompatibility(&policy, &opts).is_none());
+        // Looser query policy is rejected with the flag to rebuild with.
+        opts.hidden = true;
+        let (detail, flag) = policy_incompatibility(&policy, &opts).unwrap();
+        assert!(detail.contains("hidden"));
+        assert_eq!(flag, "--hidden");
+        opts.hidden = false;
+        opts.no_ignore = true;
+        assert_eq!(
+            policy_incompatibility(&policy, &opts).unwrap().1,
+            "--no-ignore"
+        );
+        opts.no_ignore = false;
+        opts.include_sensitive = true;
+        assert_eq!(
+            policy_incompatibility(&policy, &opts).unwrap().1,
+            "--include-sensitive"
+        );
+        opts.include_sensitive = false;
+        opts.follow_links = true;
+        assert_eq!(
+            policy_incompatibility(&policy, &opts).unwrap().1,
+            "--follow"
+        );
+        opts.follow_links = false;
+        opts.max_file_size = 0;
+        assert_eq!(
+            policy_incompatibility(&policy, &opts).unwrap().1,
+            "--max-file-size 0"
+        );
+        opts.max_file_size = 8 * 1024 * 1024;
+        assert!(
+            policy_incompatibility(&policy, &opts)
+                .unwrap()
+                .1
+                .contains("--max-file-size")
+        );
+    }
+
+    #[test]
+    fn root_prefixes_basename_then_trailing_components() {
+        let make = |path: &str, name: &str| EnrolledRoot {
+            id: "0123456789abcdef".to_string(),
+            path: path.to_string(),
+            name: name.to_string(),
+            added_at_unix_ms: 0,
+        };
+        let roots = [
+            make("/x/alpha/app", "app"),
+            make("/y/beta/app", "app"),
+            make("/x/alpha/other", "other"),
+        ];
+        let refs: Vec<&EnrolledRoot> = roots.iter().collect();
+        let prefixes = compute_root_prefixes(&refs);
+        assert_eq!(prefixes, vec!["alpha/app", "beta/app", "other"]);
+
+        let unique = [make("/x/app", "app"), make("/y/lib", "lib")];
+        let refs: Vec<&EnrolledRoot> = unique.iter().collect();
+        assert_eq!(compute_root_prefixes(&refs), vec!["app", "lib"]);
     }
 }
