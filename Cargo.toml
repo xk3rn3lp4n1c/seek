@@ -1,0 +1,47 @@
+[package]
+name = "seek"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Local developer search tool: fresh direct scans, a persistent index, background daemon and interactive TUI"
+default-run = "seek"
+
+[lib]
+name = "seek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seek"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+ignore = "0.4.35"
+memchr = "2.8"
+regex = "1.13"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+notify = "9.0"
+nucleo-matcher = "0.3.1"
+ratatui = "0.30"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+thiserror = "2.0"
+blake3 = "1.8"
+dirs = "7.0"
+crossbeam-channel = "0.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+criterion = { version = "0.8", features = ["html_reports"] }
