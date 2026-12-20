@@ -2,7 +2,7 @@
 
 Technical reference for Seek's persistent index: where it lives, the byte layout of every file, the trigram algorithm, how generations are published and recovered, how policy compatibility is decided, and how the index stays fresh (`--mode auto`, `index status` drift, and the daemon's incremental updates).
 
-It is derived from [architecture.md](architecture.md) §5–§6 and §8 and verified against `src/storage/*`, `src/indexer/*`, `src/search/trigram.rs` and `src/policy.rs` for 0.1.0. All multi-byte integers are **little-endian**. Sizes and offsets are in bytes. "rel path" always means root-relative, `/`-separated bytes with no leading `./` (raw OS bytes on Unix, UTF-8 with `/` on Windows).
+It is derived from [architecture.md](architecture.md) §5–§6 and §8 and verified against `src/storage/` (`files/`, `trigrams/`, `generation/`, `lock.rs`, `registry.rs`), `src/indexer/` (`build.rs`, `reconcile.rs`, `scope.rs`, `commands/`), `src/search/` (`trigram.rs`, `plan.rs`, `indexed/`) and `src/policy/` for 0.1.0. All multi-byte integers are **little-endian**. Sizes and offsets are in bytes. "rel path" always means root-relative, `/`-separated bytes with no leading `./` (raw OS bytes on Unix, UTF-8 with `/` on Windows).
 
 ---
 
@@ -25,6 +25,7 @@ It is derived from [architecture.md](architecture.md) §5–§6 and §8 and veri
 │   └── root-<root_id>.lock              per-root writer lock
 └── daemon/                              Unix only, 0700
     ├── daemon.lock                      singleton lock (held while running)
+    ├── daemon.start.lock                serializes concurrent `daemon start` invocations
     ├── daemon.pid                       "{pid}\n"
     ├── daemon.log                       tracing output of the daemon
     ├── state.json                       heartbeat read by search summaries
@@ -34,7 +35,7 @@ It is derived from [architecture.md](architecture.md) §5–§6 and §8 and veri
 - `root_id` is 16 lowercase hex characters (see [§2](#2-rootid)).
 - Directories are 0700 and all files are 0600 on Unix (see [security.md](security.md#2-what-the-index-stores-and-where)).
 - `current` is the **only** source of truth for the active generation. Nothing else in the directory is trusted until it is referenced from `current` and validated.
-- The data directory is `SEEK_DATA_DIR` if set, otherwise the platform data directory + `/seek` (macOS `~/Library/Application Support/seek`, Linux `$XDG_DATA_HOME/seek` or `~/.local/share/seek`, Windows `%LOCALAPPDATA%\seek`).
+- The data directory is `SEEK_DATA_DIR` if set, otherwise the platform data directory + `/seek` (macOS `~/Library/Application Support/seek`, Linux `$XDG_DATA_HOME/seek` or `~/.local/share/seek`, Windows `%LOCALAPPDATA%\seek`). `SEEK_DATA_DIR` must be an **absolute** path; a relative value is rejected with `error: SEEK_DATA_DIR must be an absolute path: '<value>'` (exit 2).
 - Nothing is stored outside the data directory.
 
 ### 1.1 Names and prefixes
@@ -145,7 +146,7 @@ Written last during a build, after `files.bin` and `trigrams.bin` are complete a
 
 ## 5. `files.bin` — the path and metadata table
 
-Implemented in `src/storage/files.rs`. Magic `SEEKFIL1`, version 1.
+Implemented in `src/storage/files/` (`table.rs`, `parse.rs`, `write.rs`). Magic `SEEKFIL1`, version 1.
 
 ### 5.1 Byte layout
 
@@ -186,12 +187,13 @@ Header:
 
 ### 5.2 Validation on load
 
-`FilesTable::load` parses the whole file into memory and rejects (as `IndexCorrupt`) any of:
+`FilesTable::load` / `FilesTable::from_bytes` parses the whole file into memory and rejects (as `IndexCorrupt`) any of:
 
 - file shorter than 64 bytes, bad magic, version ≠ 1;
 - header `flags` ≠ 0, or header `reserved` ≠ 0;
 - `path_blob_off` ≠ 64, `total_len` ≠ actual file length;
 - `path_index_off < path_blob_off`, `meta_off` not exactly after the path index, or `total_len` not matching the layout;
+- any header count/offset arithmetic that overflows `u64`/`usize`, or a computed index/meta region that does not fit in the file (counts are checked against the file length **before** any allocation, so a malformed header cannot cause a panic or an oversized allocation);
 - path index not starting at 0, last offset ≠ blob length, or offsets not strictly increasing (empty paths are therefore impossible);
 - any stored path that is not a valid relative path: empty, absolute (leading `/`), or containing an empty component, `.` or `..`;
 - documents not strictly sorted by path bytes, or directories not strictly sorted;
@@ -212,7 +214,7 @@ At the generation level ([§7](#7-generation-lifecycle-publish-gc-recovery-locki
 
 ## 6. `trigrams.bin` — sorted sparse index with delta-varint postings
 
-Implemented in `src/storage/trigrams.rs`. Magic `SEEKTRG1`, version 1.
+Implemented in `src/storage/trigrams/` (`builder.rs`, `reader.rs`, `varint.rs`). Magic `SEEKTRG1`, version 1.
 
 ### 6.1 Byte layout
 
@@ -256,11 +258,11 @@ Header:
 - file shorter than 64 bytes, bad magic, version ≠ 1, reserved ≠ 0;
 - `dir_off` ≠ 64; `keys_off` ≠ 2120;
 - `offs_off` not exactly `keys_off + 4 × entry_count` (overflow-checked);
-- `postings_off` not exactly `align8(offs_off + 8 × (entry_count + 1))`, or beyond the end of the file;
+- `postings_off` not exactly `align8(offs_off + 8 × (entry_count + 1))` (overflow-checked), or beyond the end of the file;
 - `entry_count` different from the expected count in `meta.json`;
 - `directory[0]` ≠ 0, `directory[256]` ≠ `entry_count`, the directory not monotonic, or any entry exceeding `entry_count`.
 
-The generation loader additionally checks the file length against `meta.trigrams_bytes` and `posting_count` against `meta.posting_count`. Posting ranges are bounds-checked when read (`start ≥ postings_off`, `start ≤ end ≤ file_len`), and varints are decoded with overflow checks.
+The generation loader additionally checks the file length against `meta.trigrams_bytes` and `posting_count` against `meta.posting_count`. Every header count/size computation is checked for overflow and bounds before any read or allocation, so a malformed header yields `IndexCorrupt`, never a panic or oversized allocation. Posting ranges are bounds-checked when read (`start ≥ postings_off`, `start ≤ end ≤ file_len`), and varints are decoded with overflow checks.
 
 ### 6.3 Lookup
 
@@ -273,7 +275,7 @@ The generation loader additionally checks the file length against `meta.trigrams
 
 ## 7. Generation lifecycle: publish, GC, recovery, locking
 
-Implemented in `src/storage/generation.rs`, `src/storage/lock.rs`, `src/storage/mod.rs`.
+Implemented in `src/storage/generation/` (`meta.rs`, `open.rs`, `publish.rs`), `src/storage/lock.rs`, `src/storage/mod.rs`.
 
 ### 7.1 Opening (`Generation::open_current`)
 
@@ -290,7 +292,7 @@ Readers never take locks. Any failure is reported as an `OpenOutcome`; the calle
 
 ### 7.2 Building (`src/indexer/build.rs`)
 
-The caller holds the root writer lock and supplies the target generation number (`next_generation` = `max(current, highest gen-* directory) + 1`).
+The caller holds the root writer lock and supplies the target generation number (`next_generation` = `max(current, highest gen-* directory) + 1`; an unparseable or missing `current` counts as 0 for this calculation, so a corrupt pointer never blocks a rebuild).
 
 **Phase A — metadata walk (parallel).** `scanner::walk_builder(root, policy.filter_config(threads))`: the same filter configuration as a scan, except the extension list is always empty for indexing. Collects `(rel_path, size, mtime_ns)` for every regular file and the rel path of every directory (the root itself is not stored). Both lists are sorted by `rel_path` bytes and deduplicated. Files that fail the pre-open filters (hidden, ignored, default-skip, sensitive, symlink, too large, non-regular) are not documents. Skipped counts come from the walk counters plus metadata errors.
 
@@ -324,7 +326,7 @@ and removes every other `gen-NNNNNNNNNN` directory and every leftover `gen-*.tmp
 ### 7.5 Recovery
 
 - **Crashed build:** leaves only `gen-N.tmp`; readers ignore it; the next writer removes it.
-- **Corrupt `current` or invalid generation:** `open_current` returns `Corrupt(detail)` or `Incompatible`. Readers never repair or delete anything. `seek index rebuild` (or a daemon rebuild) publishes `max existing + 1` and the failed generation is garbage-collected afterwards.
+- **Corrupt `current` or invalid generation:** `open_current` returns `Corrupt(detail)` or `Incompatible` (missing generation directory ⇒ `Corrupt("generation directory … is missing")`). Readers never repair or delete anything. `seek index rebuild` (or a daemon rebuild) calls `next_generation`, which treats an unparseable or missing `current` pointer as generation 0 and takes the maximum over the existing `gen-NNNNNNNNNN` directories, then publishes `max + 1`; the failed generation is garbage-collected afterwards. Read-only commands keep reporting `corrupt`/`missing` until that rebuild happens.
 - **`index remove` / `index clear`:** deletes the whole `roots/<id>/` directory; lock files in `locks/` are kept forever (they are empty and never reused for other roots because they are keyed by root id).
 - **Missing published generation:** `Missing` (for example a root directory that was never built, or all generations deleted by hand).
 
@@ -342,7 +344,7 @@ and removes every other `gen-NNNNNNNNNN` directory and every leftover `gen-*.tmp
 
 ## 8. Query path: candidates, intersection, and verification
 
-Implemented in `src/search/trigram.rs`, `src/storage/trigrams.rs` and `src/search/mod.rs`.
+Implemented in `src/search/trigram.rs`, `src/storage/trigrams/` and `src/search/` (`indexed/content.rs`, `indexed/names.rs`, `indexed/verify.rs`, `execute.rs`, `plan.rs`).
 
 ### 8.1 Trigram extraction
 
@@ -364,22 +366,24 @@ Result: `Candidates::Docs(Vec<u32>)` in ascending doc-id order. The cost is prop
 ### 8.3 Scope and filter re-application
 
 - Content: intersect candidate doc ids with `doc_range_for_scope_bytes(scope)` (scope = the `PATH` argument's subpath inside the enrolled root, or all), then confirm `Scope::contains_path`.
-- Apply the query's own filters to each candidate: `--ext` (on the path suffix), `--max-file-size` against the stored size, and `PathFilter::allows(rel, false)` (sensitive-path and default-skip checks on path components, then the `ignore` crate's incremental matcher for hidden and ignore files). `PathFilter` is built once per query from the query's `FilterConfig` — ignore files are read from the working tree at query time and then cached for the rest of that query.
+- Apply the query's own filters to each candidate from the **scope root** (`scope_root = enrolled_root/scope.root_rel()`, the explicit `PATH` directory, or its parent for a single-file scope): `--ext` (on the path suffix), `--max-file-size` against the stored size, and the filter built at that scope root (`ScopeFilter` in `search/execute.rs`, wrapping `PathFilter` for directory scopes) so hidden/default-skip/sensitive/ignore checks apply to components *below* the scope root. Ancestors above an explicit `PATH` are never classified — `auto` and `indexed` match a direct scan inside `node_modules/pkg`, `.hidden/`, etc. For a single-file scope only the file's own basename/symlink/ext/size rules apply (depth-0 classification). Scope paths are stripped to scope-relative before matching. `PathFilter` is built once per query from the query's `FilterConfig` — ignore files are read from the working tree at query time and then cached for the rest of that query.
 - Name queries (`--file`/`--dir`) iterate the docs or dirs in the scope range directly; `--ext` applies to files; matching is on the basename (byte literal, Unicode-lowercased literal, or regex). Regex on names is supported in indexed and auto modes.
 
 ### 8.4 Verification
 
-Verification is the only way an index candidate becomes a result. For each candidate, in parallel:
+Verification is the only way an index candidate becomes a result. It streams events through a bounded channel to the sink thread and checks the shared limit/cancel state per match. For each candidate, in parallel:
 
 1. `abs = root.join(rel)`; `symlink_metadata(abs)` — if it is now a symlink and `follow_links` is off, skip it (the candidate became a link after indexing).
 2. `read_candidate(abs, query.max_file_size)` using the **query's** current size limit: stat, read (bounded), NUL probe. If the file has grown beyond the limit, become binary, or cannot be opened, skip it (counted; a deleted candidate is skipped).
 3. `search_content(current_bytes, matcher, context, emit)` — the identical routine used by direct scans — producing `Match`/`Context` events with `source = "index"`.
 
+With `--follow` off, candidates whose path passes through a symlinked directory below the scope root are rejected before opening (`scope_ancestors_are_real_dirs`).
+
 Consequences:
 
 - The index never produces a false positive or a stale match: everything reported is a match in the current bytes of the file on disk.
 - In strict `--mode indexed` the only possible error is a **false negative** for files that were added, renamed or changed after the generation was built (or that became subject to a filter).
-- `--limit` is shared across all sources via a reservation counter, so mixing verified and live results respects the limit exactly.
+- `--limit` is shared across all sources through one `LimitState` (`scanner/scan.rs`), and indexed verification reserves a slot per emitted match (`try_reserve`); `limit_reached` becomes true only when a candidate match is actually suppressed (exactly N results with `--limit N` → `false`; an (N+1)th → `true`). Once the budget is full, context lines are dropped and verification continues only far enough to detect one further match and mark `limit_reached` (or stops on cancel/sink break). Mixing verified and live results respects the limit exactly.
 
 ### 8.5 Cost model
 
@@ -419,7 +423,7 @@ Implemented in `src/indexer/reconcile.rs`; used by `--mode auto`, `index status`
 
 `reconcile(&Generation, root_abs, scope, cfg, threads) -> Result<ReconcileDiff>`:
 
-1. Walk the live filesystem under `scope` with `cfg` (the query's `FilterConfig` in auto mode; the index policy as a `FilterConfig` for drift) using the same `walk_builder` as scans. **Metadata only**: paths, `size`, `mtime_ns`; file contents are never read.
+1. Walk the live filesystem **from the scope root** (`enrolled_root/scope.root_rel()`, i.e. the explicit `PATH` directory; a single-file scope is classified directly by `live_single_file` with depth-0 rules) with `cfg` (the query's `FilterConfig` in auto mode; the index policy as a `FilterConfig` for drift) using the same `walk_builder` as scans. Ancestors above the scope root (hidden, ignored, default-skip or sensitive directories) are never walked or classified, matching `--mode scan` when a `PATH` is passed inside such a directory. **Metadata only**: paths, `size`, `mtime_ns`; file contents are never read.
 2. Produce live file entries and live directory paths (sorted by path bytes) and merge-join them against the generation's docs and dirs in the scope range.
 
 Classification per (live, indexed) pair:
@@ -458,7 +462,7 @@ Name queries in auto mode follow the same pattern: index hits within the scope r
 The daemon never executes queries; it maintains the same on-disk format described above. Its contract (architecture §8):
 
 - **In-memory state per root:** the path table (docs/dirs with metadata) plus the decoded trigram postings as `HashMap<u32, Vec<u32>>` (trigram key → ascending doc ids). Memory is therefore roughly `4 bytes × posting pairs + ~60 bytes × distinct trigrams` (plus the path table); the architecture estimates 150–300 MB for a 500 MB corpus. State is released when the daemon exits (idle timeout, `SIGTERM`, `daemon stop`).
-- **Startup:** reload registry → for each root `open_current` → if missing/corrupt/incompatible, full build; if valid, load the in-memory state from `files.bin` + `trigrams.bin` (doc ids are the table ids; new documents get ids `doc_count + k`), run a full reconcile, apply it as one batch, and publish if anything changed. If `changed + added + removed > FULL_REBUILD_THRESHOLD = max(2000, doc_count / 4)`, do a full rebuild instead. Then start watching.
+- **Startup:** reload registry → for each root `open_current` → if missing/corrupt/incompatible, full build; if valid, load the in-memory state from `files.bin` + `trigrams.bin` (doc ids are the table ids; new documents get ids `doc_count + k`), run a full reconcile, apply it as one batch, and publish if anything changed. If `changed + added + removed > FULL_REBUILD_THRESHOLD = max(2000, doc_count / 4)`, do a full rebuild instead. If the startup publish hits the root lock (`IndexBusy`), the root is left `watching` with its pending changes and a publish retry deadline rather than stuck in `building`; the timer tick retries. Then start watching.
 - **Debounce:** per root, a quiet window of 400 ms and a maximum latency of 2000 ms (`watcher/debounce.rs::Debouncer`). Raw events are coalesced per path into `Upsert(rel)`, `Remove(rel)`, `RescanDir(rel)`, or `RescanRoot`; a rescan dominates an upsert under the same prefix.
 - **Applying a batch:**
   - `Remove(rel)` — drop the doc (and any dirs) under the prefix; a file replacing a directory is handled by the `RescanDir`/`Upsert` rules.
@@ -469,7 +473,7 @@ The daemon never executes queries; it maintains the same on-disk format describe
 - **External writer check:** before writing, the daemon takes `RootLock::try_lock`. If the on-disk `current` generation is greater than the daemon's baseline (a CLI rebuild happened), it discards its in-memory state and reloads/reconciles from disk instead of overwriting. If the lock is busy, the flush is retried.
 - **Failures:** any error moves the root to `Error { message, retry_at = now + 5 s }` and schedules a full rebuild. Watcher errors or overflow (`need_rescan()`) mark the root `error` and fall back to a full reconcile every 60 seconds.
 - **Watcher mapping:** notify's recommended watcher (FSEvents on macOS, inotify on Linux), one recursive watch per root. Access events are ignored. Changes to a file or directory named `.gitignore`, `.ignore`, `.seekignore`, or anything under `.git/info/exclude` trigger `RescanRoot`. Removed paths → `Remove`. Existing directories → `RescanDir` (the root itself → `RescanRoot`). Anything else → `Upsert`.
-- **Cooperation with the CLI:** `index rebuild`/`index add` hold the same root lock, so a flush and a rebuild never interleave. After registry changes the CLI sends IPC `reload` (best effort); the daemon also notices a changed `roots.json` mtime on its 500 ms housekeeping tick. A root removed from the registry stops being watched.
+- **Cooperation with the CLI:** `index rebuild`/`index add` hold the same root lock, so a flush and a rebuild never interleave. After registry changes the CLI sends IPC `reload` (best effort); the daemon also notices a changed `roots.json` mtime on its 500 ms housekeeping tick. A root removed from the registry stops being watched. Concurrent `seek daemon start` invocations are serialized by `daemon/daemon.start.lock` (held across liveness check, stale cleanup, spawn and readiness wait), so two starts cannot both clean stale files and race to spawn.
 - **Heartbeat:** `daemon/state.json` is rewritten (atomic, 0600) after every flush and every 5 seconds: `{pid, version, updated_at_unix_ms, roots:[{root_id, path, state, generation, pending, last_flush_unix_ms, last_error}]}`. Search summaries read it (no IPC) and treat it as fresh only if `updated_at` is less than 15 seconds old.
 
 ### 11.1 What a flush guarantees

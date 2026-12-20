@@ -191,6 +191,8 @@ seek --global --fuzzy tickcontrlr
 
 Seek applies the same filters to scans, index builds and reconciliation. Precedence, first hit wins:
 
+0. **The directory you pass as `PATH` is the filtering root.** Filters apply to entries *below* it (not to `PATH` itself or its ancestors), in every mode — so `seek needle node_modules/pkg` searches `pkg`, and `auto`/`indexed` agree with `scan`. A single-file `PATH` is still checked as a file (sensitive basename, size, binary, symlink policy).
+
 1. **Sensitive paths** — excluded even with `--hidden` or `--no-ignore`; only `--include-sensitive` re-enables them.
 2. **Hidden files and directories** (dotfiles) — unless `--hidden`.
 3. **Default-skip directories** (`.git`, `.hg`, `.svn`, `.idea`, `.vscode`, `node_modules`, `bower_components`, `vendor`, `target`, `dist`, `build`, `out`, caches, virtualenvs, `Pods`, `DerivedData`, …) — unless `--no-ignore`.
@@ -285,7 +287,7 @@ Nothing here is a measured claim for your machine; run `scripts/bench.sh` or rea
 
 ## Limitations and non-goals (0.1.0)
 
-- **Content matching is line-oriented.** A query must not contain a newline; a match is reported per line with the column of its first match on that line. Multi-line regexes and zero-width matches are not supported.
+- **Content matching is line-oriented.** A query must not contain a newline; a match is reported per line with the column of its first match on that line. Multi-line regexes are not supported, and zero-length regex matches are discarded (a pattern matches the non-empty strings it can match: `^|TODO` still finds `TODO`).
 - **Only literal, case-sensitive, ≥ 3-byte content queries use the trigram index.** Regex, case-insensitive and fuzzy content searches always scan (in every mode). `--ignore-case` literals fold ASCII only.
 - **No content hashes.** Change detection uses size + mtime with a 1-second racy window; an edit that preserves both is invisible to reconcile and to the daemon until you run `index rebuild`. Indexed verification still matches current bytes, so results are never stale.
 - **Binary detection is a NUL probe of the first 8 KiB.** Files with a later NUL are searched and rendered lossily. Invalid UTF-8 is searched as bytes.
@@ -351,18 +353,18 @@ seek/
 ├── assets/logo.png          # project logo (README banner)
 ├── src/
 │   ├── main.rs, lib.rs       # entry point: Cli::parse() → seek::run(cli) → exit code
-│   ├── cli.rs                # clap definitions (search flags, index/daemon subcommands)
-│   ├── config.rs             # data directory, defaults, size parsing, formatting helpers
+│   ├── config.rs             # data directory (SEEK_DATA_DIR), defaults, size parsing, formatting helpers
 │   ├── error.rs              # SeekError → exit code 2
-│   ├── policy.rs             # sensitive lists, default-skip dirs, PathFilter, IndexPolicy
-│   ├── scanner.rs            # walker configuration, classification, parallel scan, file matching
-│   ├── output.rs             # text/JSON writer, snippets, escaping, color, stats block
-│   ├── search/               # options, query compilation, planner/engine, literal, regex, trigram, fuzzy
-│   ├── storage/              # RootId, registry, generations, files.bin, trigrams.bin, locks
-│   ├── indexer/              # build pipeline, reconcile, index commands
-│   ├── watcher/              # notify wrapper and debouncer
-│   ├── daemon/               # lifecycle, IPC protocol, server, in-memory index state
-│   └── tui/                  # state machine, workers, ratatui rendering, editor table
+│   ├── cli/                  # clap definitions: mod.rs, search_args.rs, index.rs, daemon.rs, tests.rs
+│   ├── policy/               # sensitive/default-skip lists, FilterConfig/IndexPolicy, PathFilter
+│   ├── scanner/              # walker configuration (walk.rs), parallel scan + LimitState (scan.rs), shared content matcher (content.rs)
+│   ├── output/               # text/json writers, snippet + escaping, color/style, buffering
+│   ├── search/               # options, query, events, summary, planner (plan.rs), engine, regex/literal/trigram/fuzzy, indexed/ verification
+│   ├── storage/              # registry, locks, RootId; files/ (files.bin), trigrams/ (trigrams.bin), generation/ (publish/GC/open)
+│   ├── indexer/              # build.rs, reconcile.rs, scope.rs, shared.rs, inspect.rs, commands/ (add/list/status/rebuild/remove/clear)
+│   ├── watcher/              # notify wrapper, event mapping, debouncer
+│   ├── daemon/               # lifecycle, protocol, client, memory/ (in-memory index), server/ (control loop, indexer state machine), transport_*
+│   └── tui/                  # app/ (pure state machine), ui/ (rendering), worker.rs, editor.rs, mod.rs
 ├── tests/                    # integration tests (CLI, policy, index, recovery, fuzzy/global, TUI, daemon)
 ├── benches/                  # criterion benchmarks (literal, trigram, verify, fuzzy)
 ├── examples/gen_corpus.rs    # benchmark corpus generator
@@ -371,7 +373,7 @@ seek/
 └── .github/workflows/ci.yml  # fmt, clippy, tests on macOS/Linux/Windows, bench smoke
 ```
 
-The crate is both a library (`seek`) and a binary (`seek`): CLI parsing lives in `src/cli.rs` and the engine in `src/search/`, so search behaviour is testable without spawning a process.
+The crate is both a library (`seek`) and a binary (`seek`): CLI parsing lives in `src/cli/` and the engine in `src/search/`, so search behaviour is testable without spawning a process. Large modules are folder modules with a small `mod.rs` facade re-exporting the public API; function and type names are unchanged.
 
 ---
 

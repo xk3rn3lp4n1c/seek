@@ -89,7 +89,8 @@ The target is selected by flags; the first matching row wins.
 - Content matching is **line-oriented**: files are split on `\n`, a trailing `\r` is stripped, and each line is matched independently. A query containing `\n` is rejected (exit 2). Literal needles containing `\r` are allowed.
 - Matches are non-overlapping, leftmost-first. A line is **one result record**; `col` is the 1-based byte offset of the first match on the line, and the match list (`ranges` in JSON) includes every match on that line.
 - Literal, case-sensitive: raw byte substring search. `--ignore-case` literal: ASCII-only case folding (`é` and `É` are distinct).
-- `--regex`: `regex` crate, bytes mode, Unicode on, `multi_line(false)`, `dot_matches_new_line(false)`, `crlf(false)`. Matching is evaluated per line, so `^` and `$` anchor to the line, `.` never matches a newline, and `\n` in a pattern never matches. Zero-length matches are discarded. `--regex --ignore-case` is a case-insensitive regex (Unicode-aware).
+- `--regex`: `regex` crate, bytes mode, Unicode on, `multi_line(false)`, `dot_matches_new_line(false)`, `crlf(false)`. Matching is evaluated per line, so `^` and `$` anchor to the line, `.` never matches a newline, and `\n` in a pattern never matches. Zero-length matches are discarded, and a pattern matches exactly the non-empty strings it can match: a zero-length alternative can never hide a later match. `^|TODO` finds `TODO` in `TODO here` (column 1), `^TODO` stays anchored, `(^|TODO)here` matches `here` at the start of a line and `TODOhere` anywhere, `x*|word` finds `word`, and a pattern that can only match the empty string matches nothing. `--regex --ignore-case` is a case-insensitive regex (Unicode-aware).
+- **An explicit directory `PATH` is the filtering root.** Hidden/ignore/default-skip/sensitive checks apply to entries *below* each `PATH` directory; the directory you name and its ancestors are not classified (so `seek needle node_modules/pkg` searches `pkg` even though `node_modules` is normally skipped — the same rule in `scan`, `indexed` and `auto`). A single-file `PATH` is classified as a depth-0 entry: its own basename must pass the sensitive-file rule, extension and size limits apply to it, and it must be a regular (or, with `--follow`, followed) file, but its ancestors and hidden/ignore/default-skip rules never exclude it.
 - File-name and directory-name matching is on the basename: literal case-sensitive (bytes), literal `--ignore-case` (Unicode lowercase), or `--regex` (evaluated on the basename).
 - Fuzzy matching uses `nucleo-matcher` (fuzzy atoms, case-insensitive, smart normalization; whitespace splits atoms; no `^ $ ' !` syntax). Non-UTF-8 names are matched as lossy strings. Results are ranked by score, then shorter path, then path bytes; ties broken by candidate order. `positions` are Unicode-scalar (character) indices; in JSON they index into the emitted (escaped) `path` field (see [§5.2](#52-json-output-ndjson), [§5.3](#53-escaping)).
 - Invalid UTF-8 content is searched as bytes and rendered lossily (`U+FFFD`).
@@ -123,6 +124,8 @@ Eligibility for the persistent index:
 Details:
 
 - **Verified means current:** every index-derived match is produced by reopening the file and searching its current bytes with the same routine as `scan`. The index can never produce a stale or false-positive match. In strict `indexed` mode it can miss files that were added or changed after the generation was built.
+- **Same filters as `scan`, rooted at `PATH`:** `indexed` and `auto` re-apply the query's filters relative to the explicit `PATH` directory (the *scope root*) instead of the enrolled root. Paths inside a hidden/ignored/default-skip directory work when that directory is passed as `PATH` (ancestors above the scope root are never classified), and a single-file `PATH` gets depth-0 classification (sensitive basename, symlink, regular file, extension, size) with no ancestor checks. Candidate verification streams events and enforces `--limit`/cancel per match, with the same result set as `scan`.
+- **`limit_reached` is exact:** `true` only when at least one result was actually suppressed by `--limit`. With `--limit N`, exactly N matching results leaves `limit_reached:false`; an (N+1)th result that could not be emitted makes it `true`. The text summary line itself does not change; the stats line `limit reached: yes/no` and JSON `limit_reached` / `stats.limit_reached` report it.
 - **Fuzzy in `auto` mode** uses the path table without reconciliation (fuzzy is a ranking heuristic). Any use of the path table is reported as strategy `indexed` with freshness `snapshot`. `scan` is reported only when no path table was used.
 - **`--mode indexed` requires an index.** The following are fatal errors (exit 2):
   - Not enrolled: `error: --mode indexed requires an indexed root: '<path>' is not inside an enrolled root (run 'seek index add <path>')`
@@ -150,7 +153,8 @@ Details:
 
 - Summary strategy is one of `scan`, `indexed`, `indexed+scan` (JSON `mode`); freshness is `live` or `snapshot` (JSON `freshness`).
 - Freshness `snapshot` appends a fourth segment to the text summary: ` | snapshot: generation {g}, age {secs}s`.
-- JSON summary carries `"snapshot":{"generation":…,"built_at_unix_ms":…,"age_ms":…}` when freshness is `snapshot`, otherwise `"snapshot":null`.
+- JSON summary carries `"snapshot":{"generation":…,"built_at_unix_ms":…,"age_ms":…}` when freshness is `snapshot` **and** all indexed roots share one generation, otherwise `"snapshot":null`.
+- **Multi-root strict `indexed` on different generations:** `freshness` is still `"snapshot"` but there is no single global snapshot record, so JSON `snapshot` is `null`, the text summary omits the ` | snapshot: …` segment, and per-root `generation`/`generation_age_ms` remain in `roots[]`. Roots that share a generation report that generation's record (built-at/age from the first root).
 
 ---
 
@@ -312,11 +316,11 @@ Every result record carries `type`, `path` (display path), `abs_path`, `root` (a
 | `results` | integer | Number of result records emitted |
 | `mode` | string | Executed strategy: `"scan"`, `"indexed"`, `"indexed+scan"` |
 | `freshness` | string | `"live"` or `"snapshot"` |
-| `limit_reached` | boolean | `true` when results were truncated by `--limit` |
+| `limit_reached` | boolean | `true` only when a result was actually suppressed by `--limit` (exactly N results with `--limit N` → `false`; an (N+1)th result that could not be emitted → `true`) |
 | `elapsed_ms` | number | Total elapsed time, rounded to 0.01 ms |
 | `query` | object | `{ "text", "target", "regex", "ignore_case", "mode", "global" }` — `target` is `content`, `file`, `dir`, `fuzzy`, `fuzzy_file` or `fuzzy_dir`; `mode` is the requested `--mode` |
 | `roots` | array | Per-root outcome, see below |
-| `snapshot` | object \| null | `{ "generation", "built_at_unix_ms", "age_ms" }` when freshness is `snapshot`, else `null` |
+| `snapshot` | object \| null | `{ "generation", "built_at_unix_ms", "age_ms" }` when freshness is `snapshot` and all indexed roots share one generation; `null` for `live` runs and for multi-root strict `indexed` runs whose roots are on different generations (per-root `generation` remains in `roots[]`) |
 | `daemon` | object \| null | `{ "running", "pending_changes", "generation" }` read from the daemon state file; `null` when no daemon state is known |
 | `stats` | object | Present **only** with `--stats`; see [§5.4](#54-stats) |
 
@@ -385,7 +389,7 @@ seek stats:
 
 | Line | Meaning |
 | --- | --- |
-| `mode … threads` | Strategy, freshness, whether results were limited by `--limit`, effective worker threads (an explicit `--threads N` is clamped to `1..=256`; auto is clamped to `1..=32`) |
+| `mode … threads` | Strategy, freshness, whether any result was actually suppressed by `--limit` (exactly N results with `--limit N` reports `no`; an (N+1)th suppressed result reports `yes`), effective worker threads (an explicit `--threads N` is clamped to `1..=256`; auto is clamped to `1..=32`) |
 | `visited … searched` | Regular files/dirs that passed the walk filters; files opened and searched, and total bytes read |
 | `skipped` | Files skipped because of `--ext`, size limit, binary content (NUL byte in the first 8192 bytes), or an unreadable/IO error |
 | `pruned` | Entries excluded before opening: sensitive paths, default-skip directories, symlinks |
@@ -539,7 +543,7 @@ Rebuilds from current filesystem contents without prompting (non-destructive). W
 - The rebuild uses the policy passed on the command line. **`index rebuild` does not preserve the stored policy**: with no policy flags it rebuilds with the defaults (`hidden=false no_ignore=false include_sensitive=false follow_links=false max_file_size=4M`). Pass the flags again (for example `seek index rebuild ~/proj --hidden`) to keep a non-default policy.
 - Takes the root writer lock (waits up to 5 s, then `IndexBusy`). On success notifies the daemon (best-effort) so it can reload its state.
 - Output is the same one-line `Indexed …` format as `index add`. Exit 0 if all selected roots rebuilt, 2 if any failed.
-- Rebuild is also the recovery path for a corrupt or incompatible index: it publishes generation `max(current, highest existing) + 1` and leaves the broken generation to be garbage-collected.
+- Rebuild is also the recovery path for a corrupt or incompatible index, including an unparseable or missing `current` pointer: the next generation is `max(existing gen-* directories, current if parseable) + 1` (an unparseable/missing `current` counts as 0), so rebuild publishes a fresh valid generation and the broken one is garbage-collected. Read-only commands (`list`, `status`, searches) still report `corrupt`/`missing` until a rebuild or daemon rebuild runs.
 
 ### 7.5 `seek index remove <PATH>... [--yes]`
 
@@ -547,12 +551,13 @@ Removes one or more enrolled roots: deletes their registry entries and the whole
 
 - Destructive, so confirmation is required: with `--yes` no prompt is shown. Without `--yes`, each root prompts on stderr `Remove index for /Users/x/proj (id …)? [y/N]` and reads the answer from stdin (only `y` or `yes`, case-insensitive, confirms). If stdin is not a terminal and `--yes` is absent, the command fails immediately with `error: --yes is required when stdin is not a terminal` (exit 2).
 - Exit codes: 0 all removed; 1 a prompt was declined (declined roots stay); 2 any error (unknown selector, lock busy, I/O). Other selectors continue after an error.
+- **Partial failure keeps state consistent:** a root whose writer lock cannot be taken or whose `roots/<id>/` directory cannot be removed stays enrolled in `roots.json` and is reported with `error: …`; the registry is saved with only the successful removals. So a failed removal is never a dangling registry entry without an index directory.
 - Lock files in `locks/` are not deleted; they are tiny and harmless.
 - Removing a root never touches the indexed files themselves.
 
 ### 7.6 `seek index clear [--yes]`
 
-Same as `remove` for every enrolled root. With an empty registry it prints nothing and exits 0. Otherwise: prompts `Remove all N enrolled roots and their indexes? [y/N]` unless `--yes`; a declined prompt exits 1 without changing anything. On success prints `Cleared N enrolled roots`, removes every `roots/<id>/` directory and writes an empty `roots.json`. The `locks/` and `daemon/` directories are left in place (the daemon is told to reload).
+Same as `remove` for every enrolled root. With an empty registry it prints nothing and exits 0. Otherwise: prompts `Remove all N enrolled roots and their indexes? [y/N]` unless `--yes`; a declined prompt exits 1 without changing anything. On completion it prints `Cleared N enrolled roots` (N = the number actually removed), removes those `roots/<id>/` directories and rewrites `roots.json` (empty when all removals succeeded). Roots whose lock could not be taken or whose directory could not be removed are kept enrolled and reported as errors (exit 2). The `locks/` and `daemon/` directories are left in place (the daemon is told to reload).
 
 ---
 
@@ -564,7 +569,7 @@ The daemon follows the contract in [architecture.md §8](architecture.md#8-watch
 
 | Command | Behaviour | Output | Exit codes |
 | --- | --- | --- | --- |
-| `daemon start` | Idempotent. Starts a background process `seek daemon run` detached from the terminal, with its log in `daemon/daemon.log`. Cleans stale socket/pid/state files left by a dead process. Waits for readiness by sending IPC `ping` every 25 ms for up to 5 s. | `daemon started (pid 1234, socket /Users/x/Library/Application Support/seek/daemon/seek.sock)` or `daemon already running (pid 1234)`. On failure the last 10 lines of `daemon.log` are printed to stderr, followed by `error: daemon failed to start`. | 0 on success or already running; 2 on failure |
+| `daemon start` | Idempotent. Starts a background process `seek daemon run` detached from the terminal, with its log in `daemon/daemon.log`. Concurrent `daemon start` invocations are serialized with `daemon/daemon.start.lock` (the lock is held across the liveness check, stale-file cleanup, spawn and readiness wait; waiting times out after 15 s with `error: timed out waiting for another 'seek daemon start' to finish`). Cleans stale socket/pid/state files left by a dead process. Waits for readiness by sending IPC `ping` every 25 ms for up to 5 s. | `daemon started (pid 1234, socket /Users/x/Library/Application Support/seek/daemon/seek.sock)` or `daemon already running (pid 1234)`. On failure the last 10 lines of `daemon.log` are printed to stderr, followed by `error: daemon failed to start`. | 0 on success or already running; 2 on failure |
 | `daemon status [--json]` | Queries live state over IPC (connect timeout 500 ms). | Text (below) or the `StatusPayload` JSON (below). When the daemon is not running it prints `daemon: not running` (also with `--json`). | 0 running; 1 not running; 2 error |
 | `daemon stop` | Sends IPC `shutdown` and waits up to 10 s for the process to exit; if it is still alive afterwards it sends `SIGTERM` and waits up to 2 more seconds. When not running prints `daemon not running`. | `daemon stopped` / `daemon not running` | 0 (including not running); 2 if the daemon refuses to stop (`daemon (pid N) did not stop`) or another error |
 | `daemon run` | Hidden internal entry: runs the daemon in the foreground. Fails with `error: another daemon is already running` if the daemon lock is held. | log lines (redirected to `daemon.log` by `start`) | 0 on clean shutdown; 2 if already running or another error |
@@ -613,7 +618,7 @@ roots:
 
 ### 8.1 What the daemon does
 
-- **Startup:** reloads the registry. For each root: opens the current generation; if missing/corrupt/incompatible it does a full build; if valid it loads the path table and trigram postings into memory and runs a full reconcile against the live tree, applying the difference as one batch (or a full rebuild when `changed + added + removed > max(2000, doc_count / 4)`). Then it starts watching the root.
+- **Startup:** reloads the registry. For each root: opens the current generation; if missing/corrupt/incompatible it does a full build; if valid it loads the path table and trigram postings into memory and runs a full reconcile against the live tree, applying the difference as one batch (or a full rebuild when `changed + added + removed > max(2000, doc_count / 4)`). Then it starts watching the root. If the startup publish cannot take the root writer lock (for example a CLI `index rebuild` holds it), the root keeps its pending changes and a publish retry deadline and moves to `watching` instead of remaining in `building`; the retry runs from the timer loop.
 - **Watching:** one recursive `notify` watcher per root (FSEvents on macOS, inotify on Linux). Access events are ignored. Changes are debounced per root: a quiet window of 400 ms and a maximum latency of 2000 ms. Changes to `.gitignore`, `.ignore`, `.seekignore`, or `.git/info/exclude` trigger a full reconcile of that root; watcher overflow (`need_rescan`) does the same. Watcher errors move the root to `state: error` and fall back to a reconcile every 60 seconds.
 - **Incremental updates:** each flush applies the batched changes to the in-memory state, assigns dense document ids sorted by path, and writes a complete new generation (`gen-N+1`) with the same publish path as `index rebuild` (temporary directory, fsync, atomic rename, atomic `current` replacement, GC). If an external rebuild has advanced `current` past the daemon's baseline, the daemon discards its memory state and reloads from disk.
 - **Cooperation with the CLI:** writer locks serialize flushes against `index rebuild`/`index add`. After `index add`, `rebuild`, `remove` or `clear`, the CLI sends a best-effort `reload`; the daemon also re-reads `roots.json` when its modification time changes. A root removed from the registry stops being watched.
@@ -678,7 +683,7 @@ The CLI seeds the initial TUI state: the query, the paths, and the flags `--file
   - When path, `:line:col:` and snippet do not fit on one line, the row uses two lines: `{elided_path}:{line}:{col}:` and an indented snippet windowed around the match (with `…` where text was cut).
   - Matched text is bold + underlined (red when colors are enabled). Fuzzy matched characters are bold + underlined (yellow when colors are enabled); directory rows end with `/`.
 - **Status bar:** left-to-right order is `{count} | [N warnings (F2)] | [error: …] | [!include-sensitive] | [notice] | {strategy | [searching…] | ready} | [elapsed] | target | [in: <dir> (Ctrl+B back)] | [ctx/limit/threads/max-size] | flags | F1 help`.
-  - `{count}` is `{N} result(s)`, with ` (limit reached)` appended when the last summary says results were limited.
+  - `{count}` is `{N} result(s)`, with ` (limit reached)` appended when the last summary's `limit_reached` is true (a result was actually suppressed by `--limit`).
   - `[N warnings (F2)]` appears when warnings were collected; `[error: …]` shows the first line of a transient error; `[!include-sensitive]` appears when the CLI seeded `--include-sensitive`; `[notice]` is a transient one-key message (for example the preview width hint).
   - Strategy is `ready` when idle, `[searching…]` while debouncing/searching, or the last summary's strategy plus elapsed time. `in: <dir> (Ctrl+B back)` is shown only when the local scope differs from the default `.`.
   - `[ctx/limit/threads/max-size]` shows only non-default CLI-seeded values (for example `ctx=3 limit=250 threads=4 max-size=8M`).

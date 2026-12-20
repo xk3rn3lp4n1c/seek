@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Module layout refactored into folder modules.** The 15 largest modules were
+  split into focused folder modules (`cli/`, `policy/`, `scanner/`, `output/`,
+  `search/` incl. `indexed/`, `storage/` incl. `files/`, `trigrams/`,
+  `generation/`, `indexer/` incl. `commands/`, `daemon/` incl. `memory/` and
+  `server/`, `tui/` incl. `app/` and `ui/`, `watcher/`), each with a small
+  `mod.rs` facade re-exporting the same public paths. Function and type names
+  are unchanged; the largest file is `src/scanner/scan.rs` (581 lines).
+  `docs/architecture.md`, `docs/cli.md`, `docs/index-format.md`,
+  `docs/security.md` and `README.md` now point at the new submodules.
 - **Security hardening.** `SEEK_DATA_DIR` must be an absolute path (relative values
   exit 2); explicit `--threads` values are clamped to `1..=256` (auto unchanged at
   `1..=32`); `index add`/`index rebuild --include-sensitive` print the warning to
@@ -41,6 +50,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `path`; the watcher channel is bounded (4096) and the debouncer caps pending sets
   at 100,000 entries (escalating to a root rescan); MSRV is now declared as
   `rust-version = "1.89"`.
+
+### Fixed
+
+- **Scoped `auto`/`indexed` now match `scan` for explicit `PATH`s.** A directory
+  passed as `PATH` is the filtering root in every mode: hidden, ignore,
+  default-skip and sensitive checks apply to entries below it, never to its
+  own ancestors, and a single-file `PATH` keeps depth-0 classification
+  (sensitive basename, symlink, extension, size). Reconciliation, candidate
+  re-filtering and symlink-ancestor checks are all rooted at the scope
+  directory, so `auto` and `indexed` behave like `scan` inside
+  `node_modules/`, `.hidden/` or other normally pruned directories.
+- **Regex zero-length alternatives no longer hide matches.** The parsed HIR is
+  transformed to the non-empty-match language of the pattern (new direct
+  `regex-syntax = "0.8"` dependency), so `^|TODO` finds `TODO` at column 1,
+  `^TODO` stays anchored, `x*|word` finds `word`, and `(^|TODO)here` matches
+  `here` at line start and `TODOhere` anywhere; a pattern that can only match
+  the empty string matches nothing. Zero-length matches are still discarded
+  as a backstop.
+- **Exact `--limit` reporting.** `limit_reached` (JSON summary/stats, stats
+  block, TUI status) is `true` only when a result was actually suppressed by
+  `--limit`: exactly N results with `--limit N` reports false, an (N+1)th
+  result that could not be emitted reports true.
+- **Streaming indexed verification.** `--mode indexed`/`auto` verification now
+  streams events in bounded batches and checks `--limit`/cancel per match, so
+  limits, context suppression and early stop behave identically to `scan`.
+- **Multi-root strict `indexed` snapshot.** When indexed roots are on
+  different generations, `freshness` remains `"snapshot"` but JSON `snapshot`
+  is `null` and the text summary omits the ` | snapshot: …` segment (per-root
+  generations stay in `roots[]`); roots sharing a generation still report the
+  shared record.
+- **Corrupt index recovery and header hardening.** `index rebuild` (and daemon
+  rebuilds) recover an unparseable or missing `current` pointer by treating it
+  as generation 0 and publishing `max(existing gen-*) + 1`; readers still report
+  the index as corrupt until then. `files.bin`/`trigrams.bin` header parsing
+  uses overflow-checked, length-bounded arithmetic before any allocation, so
+  malformed headers yield `IndexCorrupt` instead of a panic or oversized
+  allocation.
+- **Daemon startup serialization and retry.** Concurrent `daemon start`
+  invocations are serialized with `daemon/daemon.start.lock` (held across the
+  liveness check, stale cleanup, spawn and readiness wait, 15 s timeout). A
+  startup reconcile publish that hits the root lock keeps its pending changes
+  and moves the root to `watching` with a publish retry deadline instead of
+  remaining in `building`.
+- **`index remove`/`clear` partial-failure safety.** Entries whose writer lock
+  cannot be taken or whose `roots/<id>/` directory cannot be removed stay
+  enrolled and are reported as errors; the registry is saved with only the
+  successful removals (exit 2 if anything failed).
+- **TUI guards.** Preview results are `seq`-guarded so a stale preview load can
+  never overwrite a newer selection; if terminal reactivation fails after an
+  editor session the TUI restores what it can and quits with an error instead
+  of drawing into a non-raw terminal.
 
 ## [0.1.0] - 2026-12-20
 

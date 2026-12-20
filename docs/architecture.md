@@ -10,51 +10,144 @@ Conventions: `rel_path` always means root-relative, `/`-separated bytes with no 
 
 Single crate, lib + bin. All features are compiled in (no cargo features; daemon transport is `cfg(unix)`-gated).
 
+**Module layout (current).** The 15 largest modules were split into folder modules with a small facade `mod.rs` that re-exports the public paths (`crate::scanner::walk_builder`, `crate::search::Engine`, `crate::output::Writer`, …), so callers are unchanged. The largest file in `src/` is `src/scanner/scan.rs` at 581 lines; every other file stays at or below ~580 lines.
+
 ```text
 /Users/reverydigital/WORKS/seek/
-├── Cargo.toml, Cargo.lock, .gitignore (/target, .DS_Store), README.md, LICENSE (MIT OR Apache-2.0), CHANGELOG.md
+├── Cargo.toml, Cargo.lock, .gitignore (/target, .DS_Store), README.md, LICENSE, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md
+├── assets/logo.png          # README banner
 ├── src/
 │   ├── main.rs            # Cli::parse() → seek::run(cli) → ExitCode
 │   ├── lib.rs             # `pub mod …` for all modules + `pub fn run(cli: Cli) -> i32`
-│   ├── cli.rs             # clap derive: Cli, Command, SearchArgs, IndexAction, DaemonAction, ValueEnums
-│   ├── config.rs          # AppPaths, SEEK_DATA_DIR, constants (SNIPPET_MAX_BYTES, defaults, parse_size)
+│   ├── config.rs          # AppPaths, SEEK_DATA_DIR (must be absolute), constants (MAX_THREADS, MAX_AUTO_THREADS, DEFAULT_MAX_FILE_SIZE, FUZZY_DEFAULT_LIMIT, SNIPPET_MAX_BYTES, parse_size, format helpers)
 │   ├── error.rs           # SeekError (thiserror) + Result<T> + exit_code()
-│   ├── policy.rs          # sensitive lists, default-skip dirs, SkipReason, PathFilter, IndexPolicy
-│   ├── scanner.rs         # WalkBuilder config, classify_entry, parallel scan, search_file (shared by scan+verify)
-│   ├── output.rs          # text/JSON Writer over EventSink, SnippetView, format_snippet, escape_display, color, stats block
-│   ├── search/
-│   │   ├── mod.rs         # Query, SearchOptions, SearchEvent, EventSink, Engine, plan(), ExecMode, Freshness, RunSummary, Stats
+│   ├── cli/               # clap derive
+│   │   ├── mod.rs         # facade (re-exports), Cli, Command, IndexPolicyArgs
+│   │   ├── search_args.rs # SearchArgs, SearchMode, ColorMode, Target flags
+│   │   ├── index.rs       # IndexAction, IndexCommand
+│   │   ├── daemon.rs      # DaemonAction
+│   │   └── tests.rs
+│   ├── policy/            # traversal policy
+│   │   ├── mod.rs         # facade re-exports
+│   │   ├── lists.rs       # sensitive lists, default-skip dirs, warnings, name predicates
+│   │   ├── filter.rs      # FilterConfig, IndexPolicy, PathFilter (IncrementalIgnore)
+│   │   └── tests.rs
+│   ├── scanner/           # traversal and shared content matching
+│   │   ├── mod.rs         # facade re-exports
+│   │   ├── walk.rs        # WalkBuilder setup, in_git_repo, configure_walk_builder, classify_entry, read_candidate, display helpers
+│   │   ├── scan.rs        # LimitState, ScanContext, scan_parallel, ScanOutcome (parallel walker + bounded channel)
+│   │   └── content.rs     # FileItem, FileSearchOutcome, search_content (shared by scan + indexed verification)
+│   ├── output/            # text/JSON writers over EventSink
+│   │   ├── mod.rs         # facade re-exports
+│   │   ├── style.rs       # SGR helpers, color decision (NO_COLOR, TERM)
+│   │   ├── snippet.rs     # SnippetView, format_snippet, format_context_line, escape_display/escape_text/escape_path
+│   │   ├── json.rs        # NDJSON records + summary/stats serialization
+│   │   ├── text.rs        # text records, summary line, stats block
+│   │   └── writer.rs (+ writer/tests.rs) # Writer, EventSink impl, buffering/flush policy
+│   ├── search/            # facade mod.rs re-exports the public API
+│   │   ├── mod.rs         # public re-exports (Query, SearchOptions, Engine, Freshness, Stats, …)
+│   │   ├── options.rs     # SearchOptions, SearchMode, ExecMode, Target, ColorMode, validation, from_cli, effective_threads, filter_config
+│   │   ├── query.rs       # Query, ContentMatcher, NameMatcher
+│   │   ├── events.rs      # SearchRoot, DisplayPath, SearchEvent, EventSink, EventSource
+│   │   ├── summary.rs     # Freshness, SnapshotInfo, Stats, RunSummary, RootOutcome, merge_stats
+│   │   ├── plan.rs        # plan_detailed, Strategy, policy_incompatibility, root prefixes
+│   │   ├── engine.rs      # Engine (pool + run orchestration, fuzzy ranking, summary/freshness assembly)
+│   │   ├── execute.rs     # ScopeFilter, emit helpers, ancestors_are_real_dirs, fuzzy candidates, metadata checks
 │   │   ├── literal.rs     # LiteralMatcher (memmem), CI literal via regex
-│   │   ├── regex.rs       # RegexMatcher
-│   │   ├── trigram.rs     # extract_trigrams, query trigrams, intersection helpers
-│   │   └── fuzzy.rs       # FuzzyQuery, fuzzy_search (nucleo-matcher)
-│   ├── storage/
-│   │   ├── mod.rs         # RootId, read_at/write helpers, fsync helpers, storage constants
+│   │   ├── regex.rs       # RegexMatcher + non-empty-language HIR transform (regex-syntax)
+│   │   ├── trigram.rs     # extract_trigrams, query_trigrams, MAX_CANDIDATES, intersection helpers
+│   │   ├── fuzzy.rs       # FuzzyQuery, fuzzy_search / fuzzy_rank_with_pool (nucleo-matcher)
+│   │   └── indexed/       # indexed execution (candidate verification + live-scan fallback)
+│   │       ├── mod.rs
+│   │       ├── verify.rs  # reconcile_for_query, streaming verification (bounded batches, limit/cancel per match), run_file_targets
+│   │       ├── content.rs # execute_indexed_content (trigram candidates + verify + auto live scan)
+│   │       └── names.rs   # execute_indexed_names (--file / --dir, literal/regex)
+│   ├── storage/           # persistent index storage
+│   │   ├── mod.rs         # RootId, read_at/write helpers, fsync helpers, rel-path validation, storage constants
 │   │   ├── registry.rs    # roots.json: Registry, EnrolledRoot
-│   │   ├── generation.rs  # GenerationMeta, current pointer, load/validate, publish/GC, OpenOutcome
-│   │   ├── files.rs       # FilesTable (files.bin) read/write
-│   │   ├── trigrams.rs    # TrigramIndexReader, TrigramIndexBuilder (trigrams.bin)
-│   │   └── lock.rs        # RootLock (exclusive, polled try_lock), registry lock
-│   ├── indexer/
-│   │   ├── mod.rs         # run_command(IndexAction), index_add/list/status/rebuild/remove/clear, enrollment resolution
-│   │   ├── build.rs       # parallel build pipeline → GenerationWriter
-│   │   └── reconcile.rs   # reconcile() metadata diff, ReconcileDiff/Counts
-│   ├── watcher/
-│   │   ├── mod.rs         # notify wrapper → WatchMsg; RawChange/RawKind
-│   │   └── debounce.rs    # Debouncer (quiet/max windows, path coalescing, Rescan escalation)
-│   ├── daemon/
-│   │   ├── mod.rs         # run_command(DaemonAction), lifecycle (spawn/pid/state.json), snapshot() for search
-│   │   ├── protocol.rs    # Request/Response/StatusPayload (serde, newline JSON)
-│   │   ├── server.rs      # control loop, Indexer thread, state machine
-│   │   ├── client.rs      # DaemonClient (connect/request), pid liveness
+│   │   ├── lock.rs        # RootLock (exclusive, polled try_lock), RegistryLock, DEFAULT_LOCK_TIMEOUT
+│   │   ├── files/         # files.bin (FilesTable)
+│   │   │   ├── mod.rs     # facade re-exports + format docs
+│   │   │   ├── table.rs   # FilesTable types, accessors, validation
+│   │   │   ├── parse.rs   # from_bytes: bounds/overflow-checked header + table parsing
+│   │   │   ├── write.rs   # write()
+│   │   │   └── tests.rs
+│   │   ├── trigrams/      # trigrams.bin
+│   │   │   ├── mod.rs     # facade re-exports + format docs
+│   │   │   ├── builder.rs # TrigramIndexBuilder
+│   │   │   ├── reader.rs  # TrigramIndexReader, Candidates, open/lookup/candidates
+│   │   │   ├── varint.rs  # ULEB128 encode/decode (overflow-checked)
+│   │   │   └── tests.rs
+│   │   └── generation/    # generation lifecycle
+│   │       ├── mod.rs     # facade re-exports
+│   │       ├── meta.rs    # GenerationMeta, dir names, next_generation, read_current
+│   │       ├── open.rs    # Generation, OpenOutcome, open_current/load
+│   │       ├── publish.rs # begin_tmp, publish, gc, cleanup_tmp
+│   │       └── tests.rs
+│   ├── indexer/           # facade mod.rs re-exports build/reconcile/Scope/run_command
+│   │   ├── mod.rs         # public re-exports
+│   │   ├── scope.rs       # Scope, scope_for_path (root-relative scope + root_rel/path_from_root)
+│   │   ├── shared.rs      # shared command helpers (progress line, build_enrolled_root, confirm, error reporting)
+│   │   ├── inspect.rs     # root inspection / drift for index list & status
+│   │   ├── commands/
+│   │   │   ├── mod.rs
+│   │   │   ├── add.rs
+│   │   │   ├── list.rs
+│   │   │   ├── status.rs
+│   │   │   ├── rebuild.rs
+│   │   │   ├── remove.rs
+│   │   │   └── clear.rs
+│   │   ├── build.rs       # build_index / build_enrolled_root → GenerationWriter pipeline
+│   │   └── reconcile.rs   # reconcile() metadata diff, ReconcileDiff/LiveEntry, RACY_MARGIN_NS, live_single_file
+│   ├── watcher/           # notify wrapper → debounced batches
+│   │   ├── mod.rs         # public re-exports, watcher setup, WatchMessage
+│   │   ├── events.rs      # RawChange/RawKind, channel capacity, debounce_change
+│   │   ├── map.rs         # notify event → RawKind mapping
+│   │   └── debounce.rs    # Debouncer (quiet/max windows, path coalescing, RescanEscalation)
+│   ├── daemon/            # facade mod.rs re-exports run_command/snapshot
+│   │   ├── mod.rs         # public re-exports, run_command() dispatch, snapshot()
+│   │   ├── lifecycle.rs   # start/status/stop, daemon.start.lock serialization, log tail
+│   │   ├── protocol.rs    # Request/Response/StatusPayload/StateFile (serde, newline JSON)
+│   │   ├── client.rs      # DaemonClient (connect/request), pid liveness (unsafe kill wrappers)
+│   │   ├── memory/        # in-memory index state
+│   │   │   ├── mod.rs     # MemoryIndex facade
+│   │   │   ├── state.rs   # in-memory doc/dir/trigram structures
+│   │   │   ├── load.rs    # from_generation
+│   │   │   ├── apply.rs   # apply_changes (Upsert/Remove/RescanDir/RescanRoot)
+│   │   │   └── publish.rs # write_generation (dense ids, posting remap, publish)
+│   │   ├── server/
+│   │   │   ├── mod.rs     # control loop + thread wiring
+│   │   │   ├── state.rs   # RootPhase, RootRuntime, timing constants
+│   │   │   ├── control.rs # socket accept loop, IPC request handling
+│   │   │   ├── lifecycle.rs # daemon run entry, singleton lock, startup/shutdown
+│   │   │   └── indexer/
+│   │   │       ├── mod.rs   # Indexer struct + thread loop
+│   │   │       ├── events.rs # watcher events → debouncer, watcher failure handling
+│   │   │       ├── flush.rs # IPC flush handling
+│   │   │       ├── roots.rs # per-root state machine: init, rebuild, apply reconcile, publish
+│   │   │       └── timers.rs # due batch/publish/retry timers
 │   │   ├── transport_unix.rs        # UnixListener/UnixStream, 0700 dir / 0600 socket
 │   │   └── transport_unsupported.rs # cfg(not(unix)): all calls → SeekError::DaemonUnsupported
 │   └── tui/
-│       ├── mod.rs         # run(paths, initial_opts) -> Result<i32>, TerminalGuard
-│       ├── app.rs         # App, AppEvent, Command, update() (pure state machine)
+│       ├── mod.rs         # run(paths, initial_opts) -> Result<i32>, TerminalGuard (restore/reactivate), event loop
 │       ├── worker.rs      # search thread + preview loader, channels, cancel flag
-│       ├── ui.rs          # render(frame, &App)
-│       └── editor.rs      # editor_command() table ($VISUAL/$EDITOR)
+│       ├── editor.rs      # editor_command() table ($VISUAL/$EDITOR)
+│       ├── app/           # pure state machine
+│       │   ├── mod.rs     # facade re-exports (App, AppEvent, Command, Update)
+│       │   ├── state.rs   # App, AppEvent, Command, Update, ResultRow, PreviewState, constants
+│       │   ├── input.rs   # InputState editing, paste insertion
+│       │   ├── keys.rs    # keymap + overlay key handling
+│       │   ├── update.rs  # App::update, preview scheduling (preview_seq guard), search lifecycle
+│       │   └── helpers.rs # small state helpers
+│       └── ui/
+│           ├── mod.rs     # render / render_themed, pane layout
+│           ├── theme.rs   # Theme::from_env (NO_COLOR presence-based)
+│           ├── text.rs    # span/escaping/width helpers
+│           ├── header.rs  # query/ext prompt line
+│           ├── results.rs # result rows (selection marker, elision, two-line fallback)
+│           ├── preview.rs # preview pane rendering
+│           ├── status.rs  # status bar + fit_status
+│           └── overlays.rs # help/warnings overlays
 ├── tests/   (see §13)  common/mod.rs, cli_search.rs, cli_index.rs, ignore_policy.rs, sensitive.rs, edge_cases.rs,
 │                       trigram_properties.rs, index_differential.rs, storage_recovery.rs, watcher_daemon.rs, fuzzy_global.rs, tui_state.rs
 ├── benches/ common/mod.rs, literal.rs, trigram.rs, verify.rs, fuzzy.rs
@@ -64,7 +157,7 @@ Single crate, lib + bin. All features are compiled in (no cargo features; daemon
 └── .github/workflows/ci.yml
 ```
 
-Module ownership is per work package (§12). WP1 creates every module file, with compiling stubs in files owned by later packages.
+Module ownership is per work package (§12). WP1 creates every module file, with compiling stubs in files owned by later packages. §12 names the original single-file modules; the folder split in §16 is purely structural (function/type names and public re-export paths are unchanged).
 
 ---
 
@@ -144,7 +237,7 @@ routes/api.php:32:31:Route::apiResource('tickets', TicketController::class);
 - Summary line (always last, stdout): `{N} {noun} | {strategy} | elapsed: {ms:.1} ms` with optional 4th segment:
   - `noun`: `match`/`matches` (N==1/else), `files`, `dirs`, `paths` (fuzzy).
   - `strategy` ∈ `scan` | `indexed` | `indexed+scan`.
-  - 4th segment only when `freshness == snapshot`: ` | snapshot: generation {g}, age {secs}s`.
+  - 4th segment only when freshness is snapshot with a shared snapshot record: ` | snapshot: generation {g}, age {secs}s` (omitted when strict-indexed roots are on different generations).
   - Example: `2 matches | indexed+scan | elapsed: 8.1 ms`.
 - `--color`: `auto` = stdout is TTY && `NO_COLOR` unset && `TERM != "dumb"`; `--json` never colors. Styles: path bold cyan, line/col green, separators default, match ranges bold red, context lines dim, summary dim, `--` dim.
 - Output is streaming; `BufWriter` flushed per event when stdout is a TTY, else every ≥32 KiB and at end. `BrokenPipe` ⇒ stop silently, exit 0 if ≥1 result else 1.
@@ -172,7 +265,7 @@ Common fields on every result: `type`, `path` (display), `abs_path`, `root` (abs
  "daemon":{"running":true,"pending_changes":0,"generation":7},
  "stats":{…Stats fields, present only with --stats…}}
 ```
-`freshness`: `"live"` | `"snapshot"`. `snapshot` is null unless snapshot. `reconcile` is `{"changed":1,"added":3,"removed":0,"unchanged":4206}` for `indexed+scan` roots. `daemon` is null when unknown. `limit_reached`: true when results were truncated by `--limit`. JSON mode writes **no** human summary line and no stats block; warnings stay on stderr as text.
+`freshness`: `"live"` | `"snapshot"`. `snapshot` is non-null only for strict `indexed` runs whose roots all share the same generation; when indexed roots are on different generations, `freshness` is still `"snapshot"` but `snapshot` is `null` (per-root `generation`/`generation_age_ms` remain in `roots[]`) and the text summary omits the ` | snapshot: …` segment. `reconcile` is `{"changed":1,"added":3,"removed":0,"unchanged":4206}` for `indexed+scan` roots. `daemon` is null when unknown. `limit_reached`: true only when a result was actually suppressed by `--limit` (exactly N results with `--limit N` → false; an (N+1)th result that could not be emitted → true). JSON mode writes **no** human summary line and no stats block; warnings stay on stderr as text.
 
 ### 2.5 Stats (text block, stderr, `--stats`)
 
@@ -205,10 +298,10 @@ daemon:     running (pid 1234, pending 0) | not running
 data dir:   /Users/x/Library/Application Support/seek
 ```
   Exit 0 if all selected roots are `ok`, 1 if any is not ok, 2 error. JSON: `{roots:[{root_id,name,path,state,generation,meta,index_bytes,drift,daemon}],data_dir}`.
-- `index rebuild [PATH]`: no PATH = all roots; PATH must be enrolled (or inside an enrolled root → resolves to that root). Non-destructive, no prompt. Takes root writer lock (waits ≤ 5 s then `IndexBusy`). Notifies daemon best-effort (`Reload`).
-- `index remove <PATH>... [--yes]`: selectors as in `status`; requires `--yes` or TTY confirmation `Remove index for /path (id …)? [y/N]`; non-TTY without `--yes` ⇒ exit 2. Removes registry entry, deletes `roots/<id>/`, notifies daemon.
-- `index clear [--yes]`: same confirmation for all roots; removes `roots/<id>/` dirs and rewrites `roots.json` empty; keeps `locks/` and (non-running) `daemon/`.
-- `daemon start`: idempotent; prints `daemon started (pid N, socket <path>)` or `daemon already running (pid N)`. Waits for readiness (IPC `ping` every 25 ms up to 5 s); failure prints last 10 lines of `daemon.log` to stderr, exit 2.
+- `index rebuild [PATH]`: no PATH = all roots; PATH must be enrolled (or inside an enrolled root → resolves to that root). Non-destructive, no prompt. Takes root writer lock (waits ≤ 5 s then `IndexBusy`). Notifies daemon best-effort (`Reload`). Recovery: an unparseable/missing `current` is treated as generation 0 when computing the next generation (`max over existing gen-*`), so rebuild recovers a corrupt pointer; readers still report Corrupt until then.
+- `index remove <PATH>... [--yes]`: selectors as in `status`; requires `--yes` or TTY confirmation `Remove index for /path (id …)? [y/N]`; non-TTY without `--yes` ⇒ exit 2. Removes registry entry, deletes `roots/<id>/`, notifies daemon. A root whose lock cannot be taken or whose directory cannot be removed stays enrolled (and is reported as an error); the registry is saved for the successful removals only.
+- `index clear [--yes]`: same confirmation for all roots; removes `roots/<id>/` dirs and rewrites `roots.json` with the entries that failed (lock/removal) kept enrolled; keeps `locks/` and (non-running) `daemon/`.
+- `daemon start`: idempotent; prints `daemon started (pid N, socket <path>)` or `daemon already running (pid N)`. Concurrent starts are serialized with `daemon/daemon.start.lock` (held across liveness check → stale cleanup → spawn → readiness wait). Waits for readiness (IPC `ping` every 25 ms up to 5 s); failure prints last 10 lines of `daemon.log` to stderr, exit 2.
 - `daemon status [--json]`: text `daemon: running (pid N, uptime 12m 04s)` + socket + idle timeout + per-root lines (`watching | building | error | missing`, generation, pending, last flush); or `daemon: not running`. Exit 0 running, 1 not running, 2 error. JSON = `StatusPayload` (§8).
 - `daemon stop`: not running → `daemon not running` exit 0. Else send `shutdown`, wait ≤ 10 s for process exit, print `daemon stopped`. On non-unix platforms: `daemon start|status|stop|run` → stderr `error: daemon is not supported on this platform` exit 2.
 - `--interactive`: TUI; requires stdout+stdin TTY and `TERM` not empty/dumb (else exit 2). CLI filter flags (`--regex`, `--ignore-case`, `--ext`, `--hidden`, `--file`, `--dir`, `--fuzzy`, `--global`, `--no-ignore`, `--follow`) seed initial TUI state. `--mode` with `--interactive` → exit 2. Exit 0 on quit.
@@ -232,10 +325,10 @@ Let *indexed-eligible content query* = literal, case-sensitive, no regex/fuzzy, 
 
 ---
 
-## 3. Core library API (contracts, `src/search/mod.rs`, `src/scanner.rs`, `src/output.rs`)
+## 3. Core library API (contracts; module paths per §1, public items re-exported by each folder's `mod.rs`)
 
 ```rust
-// ── search/mod.rs ─────────────────────────────────────────────────────────────────────────
+// ── search/ (options.rs, query.rs, events.rs, summary.rs, plan.rs, engine.rs, execute.rs) ──
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")] pub enum SearchMode { Scan, Indexed, Auto }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ExecMode { Scan, Indexed, IndexedScan } // Display: "scan" | "indexed" | "indexed+scan"
@@ -282,7 +375,7 @@ pub struct WarningEvent { pub message: String, pub path: Option<PathBuf> }
 
 pub trait EventSink { fn on_event(&mut self, ev: SearchEvent) -> std::ops::ControlFlow<()>; }   // Break = stop early (EPIPE, TUI cancel)
 
-#[derive(Clone, Debug)] pub enum Freshness { Live, Snapshot(SnapshotInfo) }
+#[derive(Clone, Debug)] pub enum Freshness { Live, Snapshot(Option<SnapshotInfo>) } // None = snapshot without a shared record (multi-root, differing generations)
 pub struct SnapshotInfo { pub generation: u64, pub built_at_unix_ms: u64, pub age: Duration }
 #[derive(Clone, Debug)] pub struct DaemonFreshness { pub running: bool, pub pending_changes: u64, pub generation: Option<u64> }
 
@@ -306,10 +399,10 @@ impl Engine<'_> {
   pub fn search(&self, opts: &SearchOptions, sink: &mut dyn EventSink) -> Result<RunSummary>;
   pub fn collect(&self, opts: &SearchOptions, cap: usize) -> Result<(Vec<SearchEvent>, RunSummary)>;  // TUI/tests convenience
 }
-// internal planner (search/mod.rs): enum Strategy { Scan, Index { generation: u64, reconcile: bool } }
-// pub(crate) fn plan(opts, paths) -> Result<Vec<(SearchRoot, Strategy)>>;  + fresh classification helpers
+// internal planner (search/plan.rs): enum Strategy { Scan, Index { generation: u64, reconcile: bool } }
+// pub(super) fn plan_detailed(opts, paths) -> Result<PlanResult>;  + policy_incompatibility, root prefixes
 
-// ── scanner.rs ────────────────────────────────────────────────────────────────────────────
+// ── scanner/ (walk.rs, scan.rs, content.rs) ─────────────────────────────────────────────
 pub const BINARY_PROBE_LEN: usize = 8192;
 pub enum SkipReason { Sensitive, DefaultDir, Symlink, NonRegular, Ext, TooLarge, Binary, Unreadable }
 pub fn walk_builder(root: &Path, f: &FilterConfig) -> ignore::WalkBuilder;        // all filters configured identically for scan, index and reconcile
@@ -320,9 +413,9 @@ pub enum FileItem<'a> { GroupStart, Match { line: u64, col: u64, ranges: &'a [(u
 pub struct FileSearchOutcome { pub bytes_searched: u64, pub matches: u64 }
 /// The one file-matching routine shared by scan and indexed verification.
 pub fn search_content(content: &[u8], matcher: &ContentMatcher, context: usize, emit: &mut dyn FnMut(FileItem<'_>) -> ControlFlow<()>) -> FileSearchOutcome;
-pub fn scan_parallel(root: &SearchRoot, opts: &SearchOptions, ctx: &ScanContext) -> ScanOutcome;   // uses WalkBuilder::threads(n).build_parallel()
+pub fn scan_parallel(root: &SearchRoot, opts: &SearchOptions, ctx: &ScanContext) -> ScanOutcome;   // walker + bounded event channel; LimitState shared with indexed verification
 
-// ── output.rs ─────────────────────────────────────────────────────────────────────────────
+// ── output/ (style.rs, snippet.rs, json.rs, text.rs, writer.rs) ───────────────────────────
 pub struct Writer<W: Write, E: Write> { /* config: json, color, context>0, stats, buffer, counts, stats, started: Instant */ }
 impl Writer<StdoutLock<'static>, StderrLock<'static>> { pub fn stdio(opts: &SearchOptions) -> Self; }
 impl<W: Write, E: Write> EventSink for Writer<W, E>;
@@ -332,7 +425,7 @@ pub fn format_snippet(line: &[u8], ranges: &[(u32, u32)]) -> SnippetView;      /
 pub fn format_context_line(line: &[u8]) -> String;
 pub fn escape_display(bytes: &[u8], expand_tabs: Option<usize>) -> String;     // §10
 
-// ── cli.rs / lib.rs ───────────────────────────────────────────────────────────────────────
+// ── cli/ (mod.rs, search_args.rs, index.rs, daemon.rs) / lib.rs ──────────────────────────
 pub fn seek::run(cli: Cli) -> i32;   // None => search or tui; Index(a) => indexer::run_command; Daemon(a) => daemon::run_command
 ```
 
@@ -340,11 +433,13 @@ pub fn seek::run(cli: Cli) -> i32;   // None => search or tui; Index(a) => index
 
 ---
 
-## 4. Traversal, ignore, and policy rules (`src/policy.rs`, `scanner.rs`)
+## 4. Traversal, ignore, and policy rules (`src/policy/`, `src/scanner/`)
 
-`FilterConfig` = `{ hidden, no_ignore, include_sensitive, follow_links, max_file_size, ext, threads }` (derived from `SearchOptions` or `IndexPolicy`).
+`FilterConfig` = `{ hidden, no_ignore, include_sensitive, follow_links, max_file_size, ext, threads }` (derived from `SearchOptions` or `IndexPolicy`; `policy/filter.rs`).
 
-**WalkBuilder configuration** (one builder per root, never multi-root — gives root attribution, correct override/ignore anchoring, and Windows drive safety). Implemented in `src/scanner.rs::configure_walk_builder(builder, root, f)`:
+**Explicit PATH is the filtering root in every mode.** A directory passed as `PATH` is the walk root for scans, reconcile and indexed candidate re-filtering (`ScopeFilter`): hidden / ignore / default-skip / sensitive checks apply to path components *below* that root, and the explicit root's own ancestors are never classified (so `seek needle node_modules/pkg` searches `pkg` even though `node_modules` would normally be pruned, exactly as a direct scan does). A single-file `PATH` still gets depth-0 classification of its own basename (sensitive file name, symlink, non-regular, extension, size) but no ancestor checks. `auto` and `indexed` match `scan` for these paths (the scope root is derived from `Scope::root_rel()`).
+
+**WalkBuilder configuration** (one builder per root, never multi-root — gives root attribution, correct override/ignore anchoring, and Windows drive safety). Implemented in `src/scanner/walk.rs::configure_walk_builder(builder, root, f)`:
 `WalkBuilder::new(root)`, `.threads(n)`, `.hidden(!hidden)`, `.ignore(!no_ignore)`, `.git_ignore(!no_ignore)`, `.git_global(!no_ignore)`, `.git_exclude(!no_ignore)`, git anchoring selected by `in_git_repo(root)` (below), `.follow_links(follow_links)`, `.max_filesize(None)` (we enforce size ourselves for exact stats), `.add_custom_ignore_filename(".seekignore")` unless `no_ignore`, `.overrides(policy_overrides(root)?)` not used (sensitive handled in `classify_entry`), `.filter_entry(move |e| classify_entry(e, &cfg).is_none())`.
 `--no-ignore` removes `.seekignore` too.
 
@@ -364,16 +459,16 @@ pub fn seek::run(cli: Cli) -> i32;   // None => search or tui; Index(a) => index
 
 `files_visited` = regular files that passed 1–8; `files_searched` = opened and searched successfully.
 
-`PathFilter` (candidate re-filtering without walking; used by indexed execution, daemon batches):
+`PathFilter` (candidate re-filtering without walking; used by indexed execution through `ScopeFilter`, daemon batches):
 ```rust
 pub struct PathFilter { /* per-thread: ignore::IncrementalIgnore (from WalkBuilder::build_matchers()[0]) + FilterConfig */ }
 impl PathFilter { pub fn new(root: &Path, cfg: &FilterConfig) -> Result<Self>; pub fn clone_for_thread(&self) -> Self;
   pub fn allows(&mut self, rel: &Path, is_dir: bool) -> bool; }   // components: Sensitive/DefaultDir/hidden rules, then matcher.matched(rel, is_dir).is_ignore() == false
 ```
-(`ignore::IncrementalIgnore::matched(&mut self, rel, is_dir) -> IncrementalMatch` with `.is_ignore()`; it applies hidden detection and ignore files. Sensitive/default-dir checks run first on the rel-path components. Candidate symlink status is re-checked by `symlink_metadata` during verification.)
+(`ignore::IncrementalIgnore::matched(&mut self, rel, is_dir) -> IncrementalMatch` with `.is_ignore()`; it applies hidden detection and ignore files. Sensitive/default-dir checks run first on the rel-path components. `PathFilter::new` is given the scope root — the explicit `PATH` directory, or the parent directory for a single-file scope (`ScopeFilter::new` in `search/execute.rs`); `ScopeFilter::allows` strips the scope prefix so `rel` is relative to that root. For a single-file scope no `PathFilter` is built: only the basename is checked against the sensitive-file rule. Candidate symlink status is re-checked by `symlink_metadata` during verification; without `--follow`, symlinked ancestors *below* the scope root reject the candidate.)
 Fallback if `IncrementalIgnore` misbehaves on a platform: implement `allows` with `Override` + cached `Gitignore` chain; the signature stays.
 
-**Matching semantics (normative).** Matching is **line-oriented**: files are split on `\n`; a trailing `\r` is stripped from each line; lines are matched independently. Queries containing `\n` are rejected (exit 2). Literal needles containing `\r` are allowed. Regex: `regex::bytes::RegexBuilder::new(pattern).case_insensitive(ignore_case).unicode(true).multi_line(false).dot_matches_new_line(false).crlf(false)`; anchors are line anchors; `\n` in a pattern never matches. Zero-length matches are discarded. `--ignore-case` literal compiles to `RegexBuilder::new(&regex::escape(needle)).case_insensitive(true).unicode(false)` (ASCII folding). Literal case-sensitive uses `memchr::memmem::Finder::into_owned` over the **whole file buffer** for candidate positions, then maps positions to lines (`memrchr(b'\n')`), next search starts at `match_end`. Both produce `Vec<(line_no, Vec<(u32,u32)>)>` per file. Output: groups with context as in §2.3 (lines classified as match/context from the full per-file map).
+**Matching semantics (normative).** Matching is **line-oriented**: files are split on `\n`; a trailing `\r` is stripped from each line; lines are matched independently. Queries containing `\n` are rejected (exit 2). Literal needles containing `\r` are allowed. Regex: `regex::bytes::RegexBuilder::new(pattern).case_insensitive(ignore_case).unicode(true).multi_line(false).dot_matches_new_line(false).crlf(false)`; anchors are line anchors; `\n` in a pattern never matches. Zero-length matches are discarded, and because of that the compiled regex matches the **non-empty language** of the pattern: `RegexMatcher::new` parses the pattern with `regex_syntax` (same flags), transforms the HIR (`non_empty_hir` in `search/regex.rs`) to remove every path that can only match the empty string while preserving anchors, look-arounds and leftmost-first order, and recompiles it (falling back to the original if the transform/recompile fails, in which case zero-length matches are still filtered after matching). Consequences: `^|TODO` finds `TODO` at column 1 of `TODO here`, `^TODO` stays anchored, `(^|TODO)here` matches `here` at line start and `TODOhere` anywhere, `x*|word` finds `word`; a pattern that can only match the empty string matches nothing. `--ignore-case` literal compiles to `RegexBuilder::new(&regex::escape(needle)).case_insensitive(true).unicode(false)` (ASCII folding). Literal case-sensitive uses `memchr::memmem::Finder::into_owned` over the **whole file buffer** for candidate positions, then maps positions to lines (`memrchr(b'\n')`), next search starts at `match_end`. Both produce `Vec<(line_no, Vec<(u32,u32)>)>` per file. Output: groups with context as in §2.3 (lines classified as match/context from the full per-file map).
 
 ---
 
@@ -395,7 +490,7 @@ Base dir: `SEEK_DATA_DIR` if set (tests, power users; must be an absolute path �
 │   ├── gen-0000000007.tmp/         # in-progress build (removed on recovery)
 │   └── gen-0000000006/             # previous generation kept for concurrent readers
 ├── locks/roots.lock, root-<root_id>.lock
-└── daemon/daemon.lock, daemon.pid, daemon.log, daemon/state.json, seek.sock   (0700 dir)
+└── daemon/daemon.lock, daemon.start.lock, daemon.pid, daemon.log, daemon/state.json, seek.sock   (0700 dir)
 ```
 `RootId` = 16 lowercase hex chars = first 8 bytes of `blake3(canonical_path_bytes)`; `pub struct RootId(pub [u8; 8])` in `storage/mod.rs`.
 
@@ -415,7 +510,7 @@ The `current` file is the only source of truth for the active generation.
 ```
 No content hash is stored (decision): change detection uses `(size, mtime_ns)` + racy-window (§6.3); a hash would add a full extra read at index time or per reconcile with no correctness gain over verification-on-open. Reserved flag bits in `files.bin` leave room for one later.
 
-### 5.2 `files.bin` — little-endian binary (`storage/files.rs`)
+### 5.2 `files.bin` — little-endian binary (`storage/files/`: table.rs, parse.rs, write.rs)
 
 ```text
 [0..64) Header
@@ -433,11 +528,11 @@ path blob      : paths concatenated: docs (doc id 0..doc_count, ascending rel_pa
 path index     : [u32; doc_count + dir_count + 1], cumulative offsets relative to path_blob_off
 doc meta       : doc_count × 24 bytes: size u64, mtime_ns i64, flags u32 (bit0 = has_trigrams), reserved u32 = 0
 ```
-Doc id = position in docs array; docs are sorted by rel_path bytes, so scopes are doc-id ranges (`doc_range_for_scope`: bisect for `scope` and `scope + 0xFF` semantics, i.e. prefix match on `scope/`). Paths are stored as raw OS bytes on Unix (lossy-decoded only for display/fuzzy) and UTF-8 on Windows. `FilesTable::validate()` rejects: non-monotonic offsets, empty paths, absolute paths, `..` components, `total_len` mismatch → `IndexCorrupt`. Empty files and 1–2-byte files are docs with `has_trigrams = false`.
+Doc id = position in docs array; docs are sorted by rel_path bytes, so scopes are doc-id ranges (`doc_range_for_scope`: bisect for `scope` and `scope + 0xFF` semantics, i.e. prefix match on `scope/`). Paths are stored as raw OS bytes on Unix (lossy-decoded only for display/fuzzy) and UTF-8 on Windows. `FilesTable::from_bytes`/`load` performs overflow-checked arithmetic on every header count and offset (counts are checked against the file length before any allocation) and rejects: bad magic/version/flags/reserved, overlapping or out-of-range header regions, non-monotonic offsets, empty paths, absolute paths, `..` components, `total_len` mismatch, unknown doc-meta flags → `IndexCorrupt` (never a panic or oversized allocation). Empty files and 1–2-byte files are docs with `has_trigrams = false`.
 
 API: `FilesTable::load(&Path) -> Result<FilesTable>`, `write(&Path, &[DocRecord], &[DirRecord])`, `doc_count()`, `dir_count()`, `doc_path(u32) -> &[u8]`, `doc(u32) -> DocRef`, `dir_path(u32) -> &[u8]`, `lookup_doc(&[u8]) -> Option<u32>`, `doc_range_for_scope(&str) -> Range<u32>`, `validate()`. Readers load the whole table (≈ 60–100 B per path in memory; 6 MB for 100k files).
 
-### 5.3 `trigrams.bin` — sorted sparse index + delta-varint postings (`storage/trigrams.rs`)
+### 5.3 `trigrams.bin` — sorted sparse index + delta-varint postings (`storage/trigrams/`: builder.rs, reader.rs, varint.rs)
 
 ```text
 [0..64) Header
@@ -476,12 +571,12 @@ impl TrigramIndexBuilder {
 ```
 Memory during build: `HashMap` entry + min-heap alloc ≈ 56 B per distinct trigram + postings bytes (≤ 2.5 B per pair). Estimate: index ≈ **30–60 % of indexed text bytes** (typical source: ~1.5–2.5 B per distinct (trigram, doc) pair), `files.bin` ≈ 100 B/file. Document the numbers in `index status` so users can judge. Future optimizations (not now): roaring/block compression, 16-bit local doc ids.
 
-### 5.4 Generation lifecycle, atomic publish, recovery, locking (`storage/generation.rs`, `lock.rs`)
+### 5.4 Generation lifecycle, atomic publish, recovery, locking (`storage/generation/`: meta.rs, open.rs, publish.rs; `lock.rs`)
 
-- `Generation::open_current(root_dir, root_id) -> Result<OpenOutcome>`; `OpenOutcome::{Valid(Generation), Missing, Corrupt(String), Incompatible{found: u32, expected: u32}}`. Validates: `current` parses; `gen-N/meta.json` exists, `schema_version == SCHEMA_VERSION(1)`, `root_id` matches; `files.bin`/`trigrams.bin` headers + lengths validate (`FilesTable::validate`, bounds checks). Incompatible = schema mismatch only.
+- `Generation::open_current(root_dir, root_id) -> Result<OpenOutcome>`; `OpenOutcome::{Valid(Generation), Missing, Corrupt(String), Incompatible{found: u32, expected: u32}}`. Validates: `current` parses; `gen-N/meta.json` exists, `schema_version == SCHEMA_VERSION(1)`, `root_id` matches; `files.bin`/`trigrams.bin` headers + lengths validate (`FilesTable::validate`, overflow-checked header arithmetic, bounds checks). Incompatible = schema mismatch only.
 - `Generation::load(root_dir, gen, root_id)` opens files; on failure of any file after `current` was read (GC race), re-read `current` once.
-- **Publish** (caller holds `RootLock`): `gen = max(current, highest gen-* dir) + 1`; build into `roots/<id>/gen-NNNNNNNNNN.tmp/`; write files, `sync_all` each, write `meta.json` last, fsync dir; `rename(tmp, gen-NNNNNNNNNN)`; write `current.tmp` (`"{N}\n"`), fsync, `rename(current.tmp, current)` (Windows: retry up to 20×50 ms on sharing violation), fsync root dir; GC every `gen-*` except new current and previous (errors ignored, retried next publish); remove stale `*.tmp`.
-- **Recovery**: any `open` ignores `*.tmp`; a crashed build leaves only a `.tmp` dir which the next writer deletes. Corrupt `current`/invalid gen: `open_current` returns `Corrupt`; `index rebuild` or `index add`/daemon rebuild writes generation `max_existing + 1`. No automatic destructive recovery in readers.
+- **Publish** (caller holds `RootLock`): `next_generation` = `max(current, highest gen-* dir) + 1`; an unparseable or missing `current` is treated as 0 for this calculation only (`generation/meta.rs::next_generation`). Build into `roots/<id>/gen-NNNNNNNNNN.tmp/`; write files, `sync_all` each, write `meta.json` last, fsync dir; `rename(tmp, gen-NNNNNNNNNN)`; write `current.tmp` (`"{N}\n"`), fsync, `rename(current.tmp, current)` (Windows: retry up to 20×50 ms on sharing violation), fsync root dir; GC every `gen-*` except new current and previous (errors ignored, retried next publish); remove stale `*.tmp`.
+- **Recovery**: any `open` ignores `*.tmp`; a crashed build leaves only a `.tmp` dir which the next writer deletes. A corrupt/unparseable `current` or invalid gen: `open_current` returns `Corrupt`/`Missing`; readers never repair. `index rebuild` or `index add`/daemon rebuild writes `max over existing gen-* + 1` (unparseable `current` treated as 0) and the broken generation is GC'd; this is the documented recovery path for a corrupt pointer.
 - **Locks** (std `File::try_lock`, stable since 1.89; polled): `RootLock::acquire(root_id, timeout)`: exclusive lock on `locks/root-<id>.lock`; poll `try_lock()` every 25 ms up to `timeout` (default 5 s) → `SeekError::IndexBusy(root, "another seek process is updating this index")`. `RegistryLock` on `locks/roots.lock`, same pattern. Readers take no locks. Daemon singleton = exclusive `daemon/daemon.lock` held for process lifetime. Lock files are never deleted.
 - Registry writes: read → modify → write `roots.json.tmp` → fsync → rename, under `RegistryLock`.
 
@@ -505,10 +600,10 @@ Memory during build: `HashMap` entry + min-heap alloc ≈ 56 B per distinct trig
 - **Intersection:** for each query trigram read posting byte range; missing entry ⇒ `Candidates::Empty` immediately. Sort lists by byte length ascending; decode the smallest into `Vec<u32>` (bail `TooMany{smallest}` if its doc count > `MAX_CANDIDATES = 4_000_000`; treated as not eligible → scan). For each remaining list, stream-decode varints and merge against the current candidate vec (linear merge, reusing buffers). Result `Docs(Vec<u32>)` ascending.
 - **Scope & filters:** intersect doc ids with `doc_range_for_scope(scope)` (two binary searches), then drop docs failing `--ext` (on path suffix) and `PathFilter::allows(rel, false)`.
 - **Verification:** rayon parallel over candidates; per doc: `abs = root.join(rel)`; `symlink_metadata` (skip if symlink and `!follow_links` — candidate became a link); `open` + `read_candidate` (size may have changed: use the *current* size; if now > `max_file_size` → skip; if now binary → skip); `search_content(current_bytes, matcher, context, emit)` → `Match` events with `source = EventSource::Index`. Failures to open (deleted) are counted `verified_missing` and skipped silently (strict snapshot) or counted as removed. Candidates are **always** verified against live bytes: the index never produces a false positive, only (in snapshot mode) a false negative for files changed after the build.
-- **`--limit` / `--context`:** identical to scan; verification emits through the same `Writer`; limit checked via shared `AtomicU64` before starting each candidate.
+- **`--limit` / `--context` (streaming):** identical to scan. Verification streams events in bounded batches through a channel to the sink thread and checks the shared `LimitState` per match: `try_reserve()` claims a result slot (a result that cannot be reserved marks `limit_reached` and stops that file), cancel (broken pipe / TUI cancel) is checked before emitting, and `--context` lines are dropped once the budget is full. Exactly N results with `--limit N` leaves `limit_reached=false`; the (N+1)th candidate match that is suppressed sets it true. Same semantics for `--file`/`--dir` indexed hits and live-scan fallbacks.
 - **Cost model:** lookup ~O(k log n) preads; verification cost ∝ total bytes of candidate files. Common terms degrade gracefully (candidates ≈ matched docs).
 
-### 6.3 Planner, auto mode, reconcile (`search/mod.rs`, `indexer/reconcile.rs`)
+### 6.3 Planner, auto mode, reconcile (`search/plan.rs`, `indexer/reconcile.rs`)
 
 `plan(opts, paths)`:
 1. Resolve search roots: `--global` → every enrolled root (`Registry`), sorted by path, each with its unique `root_prefix`; else canonicalize each `PATH` (dedupe by canonical path, keep first). Missing PATH → `PathNotFound` (exit 2). A file PATH is allowed (single-file root; indexed only if inside an enrolled root).
@@ -523,7 +618,7 @@ pub struct ReconcileDiff { pub changed: Vec<u32>, pub added: Vec<LiveEntry>, pub
 pub fn reconcile(gen: &Generation, root_abs: &Path, scope: &Scope, cfg: &FilterConfig, threads: usize) -> Result<ReconcileDiff>;
 pub const RACY_MARGIN_NS: i64 = 1_000_000_000;
 ```
-Walk the filesystem under `scope` with the **query's** `FilterConfig` (metadata only; parallel), producing live entries sorted by rel_path (`Vec<LiveEntry>` + dir list for `--dir`). Merge-join against `FilesTable` docs:
+Walk the filesystem from the scope root (`enrolled_root/scope.root_rel()`, i.e. the explicit `PATH` directory; for a single-file scope the file is classified directly by `live_single_file` with only basename/depth-0 rules) with the **query's** `FilterConfig` (metadata only; parallel), producing live entries sorted by rel_path (`Vec<LiveEntry>` + dir list for `--dir`). Ancestors above the scope root are never walked or classified, so a `PATH` inside a hidden/ignored/default-skip directory is reconciled exactly as a direct scan would search it. Merge-join `against `FilesTable` docs:
 - *unchanged*: same rel_path, `size` equal, `mtime_ns` equal, and `mtime_ns + RACY_MARGIN_NS < meta.built_at_unix_ns` (files modified within 1 s of the build are "racy" → treated as changed, git-style).
 - *changed*: present both, size or mtime differ, or racy.
 - *added*: live only. *removed*: index only.
@@ -539,7 +634,8 @@ Query config must be a **subset** of the index policy's allowed file set, else s
 ### 6.5 Freshness reporting
 
 - `scan` / `indexed+scan` ⇒ `Live` (no snapshot segment; JSON `"freshness":"live"`).
-- `indexed` ⇒ `Snapshot { generation, built_at_unix_ms, age }` ⇒ text summary appends ` | snapshot: generation 7, age 42s`; JSON adds `"snapshot"` + root `generation`.
+- `indexed` ⇒ `Snapshot(Some { generation, built_at_unix_ms, age })` ⇒ text summary appends ` | snapshot: generation 7, age 42s`; JSON adds `"snapshot"` + root `generation`.
+- Multi-root strict `indexed` with roots on **different** generations ⇒ `Snapshot(None)`: JSON `freshness` is still `"snapshot"` but `snapshot` is `null`, the text summary omits the ` | snapshot: …` segment, and per-root `generation`/`generation_age_ms` remain in `roots[]`. Roots sharing one generation report that generation's record (the first root's built_at/age).
 - `daemon` object in summary: from `daemon::snapshot(paths)` (reads `daemon/state.json`, checks pid liveness via `kill(pid, 0)`; fresh if `updated_at` < 15 s old) → `DaemonFreshness`. Never blocks on IPC during search.
 
 ---
@@ -566,14 +662,14 @@ Query config must be a **subset** of the index policy's allowed file set, else s
 
 **Role:** the daemon is an **index-maintenance process only** — it watches enrolled roots, applies debounced incremental updates and publishes generations; it does **not** execute queries. CLI/TUI always run `Engine` locally against the published generation. Rationale: one result-semantics implementation, tiny IPC surface, a dead daemon degrades freshness but never breaks search; freshness is visible through generation and flush times.
 
-**Lifecycle** (`daemon/mod.rs`):
-- `start`: `AppPaths::ensure_layout`; if `daemon.lock` not obtainable (`try_lock` WouldBlock) → read pid, print `daemon already running (pid N)`, exit 0. Otherwise remove stale `seek.sock`/`daemon.pid`/`daemon/state.json` left by a dead process; spawn `current_exe() daemon run` with `stdin=null`, `stdout/stderr = daemon.log` (truncate), `process_group(0)` (unix), env inherited (so `SEEK_DATA_DIR` propagates); poll `ping` every 25 ms up to 5 s; on success print pid (from pid file) and socket path; on failure print `daemon.log` tail and exit 2.
+**Lifecycle** (`daemon/lifecycle.rs`):
+- `start`: `AppPaths::ensure_layout`; acquire the exclusive `daemon/daemon.start.lock` (polled up to 15 s; timeout → `error: timed out waiting for another 'seek daemon start' to finish`, exit 2) and hold it across the entire sequence so concurrent starts cannot both decide "not running" and unlink each other's socket. Then: if `daemon.lock` not obtainable (`try_lock` WouldBlock) → read pid, print `daemon already running (pid N)`, exit 0. Otherwise remove stale `seek.sock`/`daemon.pid`/`daemon/state.json` left by a dead process; spawn `current_exe() daemon run` with `stdin=null`, `stdout/stderr = daemon.log` (truncate), `process_group(0)` (unix), env inherited (so `SEEK_DATA_DIR` propagates); poll `ping` every 25 ms up to 5 s; on success print pid (from pid file) and socket path; on failure print `daemon.log` tail and exit 2.
 - `run` (foreground/hidden): acquire `daemon.lock` exclusively (else exit 2 `another daemon is already running`); write `daemon.pid` (`"{pid}\n"`); on unix bind `daemon/seek.sock` (if exists: try connect → success means running → exit; else unlink), chmod 0600; write initial `state.json`. Threads: *control* (main; accept loop), *watcher-io* (owns notify watcher, forwards to channel), *indexer* (owns `HashMap<RootId, RootState>`, debouncer, publishes, heartbeats). Shutdown (IPC `shutdown`, idle timeout, or `SIGTERM` default-kill leaving stale files that `start` cleans): stop watcher, join indexer after pending flush, remove socket/pid/state files, exit 0.
 - `status`: via IPC `status` (connect timeout 500 ms); not running → text/exit 1. `stop`: IPC `shutdown`, wait up to 10 s on pid liveness (`kill(pid,0)`), escalate to SIGTERM, print result.
 - Stale socket/pid: any failed `connect` (ENOENT/ECONNREFUSED) or `daemon.lock` being free marks the old state stale; `start`/`run` clean it.
 - Idle shutdown: default `IDLE_TIMEOUT = 1800 s` (override `SEEK_DAEMON_IDLE_SECS`, `0` = never): exit when no watch events, no IPC requests, no pending changes, and no root building for that period. Timer resets on any activity. Idle shutdown releases the in-memory index (daemon RSS ≈ `4 B × posting pairs + ~60 B × distinct trigrams`, e.g. 150–300 MB for a 500 MB corpus).
 
-**Indexer state machine (per root):** `Watching { generation, pending } | Building | Error { message, retry_at } | Missing`. Startup: reload registry; for each root: `open_current`; missing/corrupt/incompatible → full build; valid → load in-memory state from `files.bin` + `trigrams.bin` (decode postings into `HashMap<u32, Vec<u32>>`, doc ids = table ids; next new doc id = `doc_count + k`), run full reconcile diff; apply as one batch; if `changed + added + removed > FULL_REBUILD_THRESHOLD` (`max(2000, doc_count / 4)`) → full rebuild instead; publish if dirty. Then `watcher::start(root)` → `Watching`.
+**Indexer state machine (per root):** `Watching { generation, pending } | Building | Error { message, retry_at } | Missing`. Startup: reload registry; for each root: `open_current`; missing/corrupt/incompatible → full build; valid → load in-memory state from `files.bin` + `trigrams.bin` (decode postings into `HashMap<u32, Vec<u32>>`, doc ids = table ids; next new doc id = `doc_count + k`), run full reconcile diff; apply as one batch; if `changed + added + removed > FULL_REBUILD_THRESHOLD` (`max(2000, doc_count / 4)`) → full rebuild instead; publish if dirty. If that startup publish cannot take the root lock (`IndexBusy`), the root keeps `dirty` and a `publish_retry_at` deadline and transitions to `Watching` (not stuck in `Building`) so the timer tick retries the publish; non-busy publish errors move it to `Error`. Then `watcher::start(root)` → `Watching`.
 
 **Incremental update strategy — decision: in-memory state + full generation rewrite per flush.**
 - Batch apply: coalesce raw changes into a `HashMap<PathBuf(rel), ChangeKind>` with `ChangeKind ∈ {Upsert, Remove, RescanDir(rel), RescanRoot}`; `RescanDir`/`RescanRoot` dominate `Upsert` under the same prefix. Apply: `Remove` → drop docs under prefix (and dirs); `Upsert` → stat via `PathFilter` (with index policy): missing/excluded/binary/too-large → remove or ignore; else read, extract, replace doc (update metadata, remove old trigrams from lists, add new with the same doc id); new doc → new id at end. `RescanDir` → walk that subtree with the walker, diff against state under prefix. At publish time, sort doc states by rel_path, assign dense ids, remap postings through a `Vec<u32>` id map (sorted/deduped per trigram) and feed `TrigramIndexBuilder` in ascending doc order (required by the delta encoding, §5.3).
@@ -652,7 +748,7 @@ Constants: `TUI_RESULT_CAP = 5000`, `QUERY_DEBOUNCE_MS = 120`, `PREVIEW_DEBOUNCE
 
 Overlay key handling — help overlay: `↑`/`↓` scroll 1 entry, `PgUp`/`PgDn` scroll 5 (`OVERLAY_PAGE_ENTRIES`), `Esc` and `F1` close, `Ctrl+C` quits; every other key (including `F2` and paste) is swallowed. Warnings overlay: `↑`/`↓` scroll 1 warning, `PgUp`/`PgDn` scroll 5, `Esc` and `F2` close, `F1` opens help on top, `Ctrl+C` quits; every other key (including paste) is swallowed. `Ctrl+C` and `F1` are handled before overlay-specific branches, so `Ctrl+C` always quits and `F1` always toggles help.
 
-**Search worker (`worker.rs`):** one long-lived thread + `crossbeam_channel` (`command_tx`, `update_tx`); each `StartSearch` bumps `seq`, sets the previous `Arc<AtomicBool>` cancel flag (checked by the sink → `ControlFlow::Break`), and runs `Engine::search` with a channel sink that pushes `Update::Batch` every 250 events or 50 ms (whichever first), then `Done`. UI drops updates whose `seq != self.seq`. TUI result cap: `TUI_RESULT_CAP = 5000` rows (`opts.limit` set to min(limit, cap); when `base.limit == 0`, `opts.limit` is `FUZZY_DEFAULT_LIMIT` for fuzzy targets and `TUI_RESULT_CAP` otherwise; TUI always uses `SearchMode::Auto`, `threads = effective_threads()`). Preview worker: separate thread; `LoadPreview` seq-guarded; reads ≤ `PREVIEW_MAX_BYTES = 262_144`, ≤ 10 000 lines, renders via `format_context_line` with tabs expanded to 4 spaces, binary → `Binary{size}`, dir → up to 200 names sorted. The preview pane title left-elides the path keeping the basename and `(N lines[, truncated])` / `(N entries[, truncated])` suffix; the highlighted line is windowed around its match ranges with `…`; preview events are ignored while `preview_visible()` is false.
+**Search worker (`worker.rs`):** one long-lived thread + `crossbeam_channel` (`command_tx`, `update_tx`); each `StartSearch` bumps `seq`, sets the previous `Arc<AtomicBool>` cancel flag (checked by the sink → `ControlFlow::Break`), and runs `Engine::search` with a channel sink that pushes `Update::Batch` every 250 events or 50 ms (whichever first), then `Done`. UI drops updates whose `seq != self.seq`. TUI result cap: `TUI_RESULT_CAP = 5000` rows (`opts.limit` set to min(limit, cap); when `base.limit == 0`, `opts.limit` is `FUZZY_DEFAULT_LIMIT` for fuzzy targets and `TUI_RESULT_CAP` otherwise; TUI always uses `SearchMode::Auto`, `threads = effective_threads()`). Preview worker: separate thread; `LoadPreview` carries `seq` from `App::preview_seq` (incremented on every schedule, reset of the preview state) and `App::update` ignores any `Preview` result whose `seq` does not match the current `preview_seq` (or when previews are not accepting), so a stale/out-of-order preview load can never overwrite a newer selection; reads ≤ `PREVIEW_MAX_BYTES = 262_144`, ≤ 10 000 lines, renders via `format_context_line` with tabs expanded to 4 spaces, binary → `Binary{size}`, dir → up to 200 names sorted. The preview pane title left-elides the path keeping the basename and `(N lines[, truncated])` / `(N entries[, truncated])` suffix; the highlighted line is windowed around its match ranges with `…`; preview events are ignored while `preview_visible()` is false. Editor round-trip: `TerminalGuard::restore()` before launch; `TerminalGuard::reactivate()` re-enters raw mode/alternate screen/bracketed paste marking the guard active first and calling `restore()` on any partial failure; if reactivation fails the TUI reports `failed to restore terminal` and quits instead of drawing into a non-raw terminal.
 
 **Editor (`editor.rs`):** `pub fn editor_command(path: &Path, line: Option<u64>, col: Option<u64>) -> (String, Vec<String>)`: program = first whitespace token of `$VISUAL` else `$EDITOR` (extra tokens kept as leading args), resolution by program basename: `vim|vi|nvim` → `+{line} {file}`; `nano|micro` → `+{line} {file}`; `emacs` → `+{line}:{col} {file}`; `hx|helix` → `{file}:{line}:{col}`; `code|cursor|codium` → `--goto {file}:{line}:{col}`; `subl|zed|zeditor` → `{file}:{line}:{col}`; anything else → `{file}`. No env → platform opener: macOS `open -t {file}`, Linux `xdg-open {file}`, Windows `cmd /C start "" {file}`. Flow: `SuspendForEditor` → `ratatui::restore()` → `Command::new(prog).args(args).status()` (inherit stdio) → `ratatui::init()` → full redraw, preview reload.
 
@@ -660,7 +756,7 @@ Overlay key handling — help overlay: `↑`/`↓` scroll 1 entry, `PgUp`/`PgDn`
 
 ---
 
-## 10. Security & privacy (`policy.rs`, `output.rs`, `config.rs`)
+## 10. Security & privacy (`policy/`, `output/`, `config.rs`)
 
 - **Sensitive directories** (case-sensitive basename match; excluded even with `--hidden`/`--no-ignore`; re-enabled only by `--include-sensitive`): `.ssh .gnupg .aws .azure .kube .docker .password-store .1password .secrets .pki .terraform.d Keychains`.
 - **Sensitive files** (basename rules): `.env`, `.env.*` **except** suffixes `.example .sample .template .dist .defaults`; `*.pem *.key *.p12 *.pfx *.jks *.keystore *.kdbx *.ppk`; `id_rsa* id_dsa* id_ecdsa* id_ed25519*` except `*.pub`; `.netrc _netrc .npmrc .pypirc .htpasswd .pgpass .my.cnf .git-credentials .bash_history .zsh_history .python_history .history`; `credentials credentials.json credentials.yml credentials.yaml secrets.yml secrets.yaml secrets.json service-account.json`.
@@ -668,7 +764,7 @@ Overlay key handling — help overlay: `↑`/`↓` scroll 1 entry, `PgUp`/`PgDn`
 - `--include-sensitive` prints `seek: warning: --include-sensitive: searching files normally excluded (.env*, *.pem, *.key, id_rsa*, .ssh/, …); results may contain secrets` to stderr once. `index add`/`index rebuild` print the same warning once to stderr when `--include-sensitive` is given.
 - **Symlinks:** never followed by default; symlink entries are skipped in scans and not indexed. `--follow` opts in (ignore crate loop detection; documented that it can leave the root). Roots are canonicalized; index rel paths validated (no `..`, not absolute) on load; file opens use `root.join(rel)`.
 - **Escaping** (`escape_display(bytes, expand_tabs: Option<usize>)`): decode UTF-8 lossily; `\t` → kept (CLI) or spaces (TUI); every `char::is_control()` (C0, DEL, C1) → `\xNN` (≤ U+007F) or `\u{NNNN}`; bidi/zero-width spoofing chars `U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F` → `\u{NNNN}`; invalid bytes → `U+FFFD`. Applied to paths, snippets, context lines, warnings, and all JSON string fields (so JSON printed to a terminal is also inert). JSON output never contains ANSI.
-- **Permissions:** data dir 0700, all files 0600, socket 0600 inside 0700 dir, dirs created with `DirBuilderExt::mode(0o700)`. Registry/data never world-readable. Document in README and `docs/security.md` that the index contains paths/metadata and trigram postings from indexed files (and search results may contain secrets).
+- **Permissions:** data dir 0700, all files 0600 (including `daemon/daemon.start.lock`), socket 0600 inside 0700 dir, dirs created with `DirBuilderExt::mode(0o700)`. Registry/data never world-readable. Document in README and `docs/security.md` that the index contains paths/metadata and trigram postings from indexed files (and search results may contain secrets).
 - **Offline:** no HTTP client, no telemetry, no network listeners; IPC is a unix-domain socket only. Windows: daemon disabled.
 - **Destructive ops:** `index remove` / `index clear` need `--yes` or TTY confirmation; non-TTY w/o `--yes` → exit 2. `index rebuild`/`add` never prompt. Index scope = only explicitly enrolled dirs; auto mode never creates an index implicitly.
 - Safe Rust only; no `unsafe` expected (`libc` calls are safe wrappers; document any `unsafe` in one place with `// SAFETY:`).
@@ -686,6 +782,7 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 ignore = "0.4.35"                      # needs >=0.4.35 for build_matchers()/IncrementalIgnore
 memchr = "2.8"
 regex = "1.13"
+regex-syntax = "0.8"                   # HIR transform for non-empty regex language (search/regex.rs)
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -707,7 +804,7 @@ tempfile = "3"; assert_cmd = "2"; predicates = "3"; criterion = { version = "0.8
 
 [[bench]] name = "trigram"; harness = false     # + literal, verify, fuzzy
 ```
-Explicitly **not** used: `anyhow` (thiserror everywhere), `sha2`, `memmap2` (pread is sufficient; revisit after profiling), `walkdir`, `bstr`, `owo-colors`/`anstyle` (≈40 lines of SGR helpers in `output.rs`), `tantivy`, `tree-sitter`. Risks: `ratatui 0.30` is newly modularized — pin the minor; `nucleo-matcher::Matcher` costs ~135 KB per instance and must be reused per thread; `ignore 0.4.35` `IncrementalIgnore` is new — pin `>=0.4.35, <0.5`; `Cargo.lock` committed.
+Explicitly **not** used: `anyhow` (thiserror everywhere), `sha2`, `memmap2` (pread is sufficient; revisit after profiling), `walkdir`, `bstr`, `owo-colors`/`anstyle` (≈40 lines of SGR helpers in `output/style.rs`), `tantivy`, `tree-sitter`. Risks: `ratatui 0.30` is newly modularized — pin the minor; `nucleo-matcher::Matcher` costs ~135 KB per instance and must be reused per thread; `ignore 0.4.35` `IncrementalIgnore` is new — pin `>=0.4.35, <0.5`; `Cargo.lock` committed.
 
 ---
 
@@ -831,7 +928,7 @@ The plan above is kept as the engineering record. This section lists the places 
 
 6. **`NO_COLOR` is presence-based.** Auto color is disabled whenever `NO_COLOR` is present in the environment, including when set to an empty string (`output.rs` checks `env::var_os("NO_COLOR").is_none()`). This is stricter than the no-color.org convention ("non-empty value"). `--color always` still colors; `--json` never does.
 
-7. **`--limit` is optional and resolved in `SearchOptions::from_cli`.** The CLI field is `Option<usize>`; `None` becomes `100` for fuzzy targets (`FUZZY_DEFAULT_LIMIT`) and `0` (unlimited) for content/file/dir targets. An explicit `--limit 0` is unlimited for every target, including fuzzy. `limit_reached` is true when results were truncated by `--limit`.
+7. **`--limit` is optional and resolved in `SearchOptions::from_cli`.** The CLI field is `Option<usize>`; `None` becomes `100` for fuzzy targets (`FUZZY_DEFAULT_LIMIT`) and `0` (unlimited) for content/file/dir targets. An explicit `--limit 0` is unlimited for every target, including fuzzy. `limit_reached` is true only when a result was actually suppressed by `--limit` (item 17(c)).
 
 8. **Fuzzy auto mode reports a snapshot.** For fuzzy targets `plan_auto_root` sets `reconcile = false`, so no reconcile walk runs; if any queried root used the index path table the summary is `indexed` + `snapshot` (per §7). A mixed run (some roots from the path table, some walked) reports `indexed` with `live` freshness because one root was scan-only, matching the engine's general rule (snapshot only when every root is strict-indexed).
 
@@ -840,7 +937,7 @@ The plan above is kept as the engineering record. This section lists the places 
 10. **Daemon user-facing details verified against the implementation.** `daemon status` text is:
     `daemon: running (pid N, uptime 12m 04s)` / `socket: <path>` / `idle timeout: 1800s` / `roots:` followed by lines `  <path> (<root_id>) <state> generation=<N|-> pending=<N> last_flush=<YYYY-MM-DD HH:MM:SS UTC|never>[ error=<message>]`, or `roots: none`. When the daemon is not running, `daemon status` (with or without `--json`) prints `daemon: not running` and exits 1. `daemon start` on a failed start prints the last 10 lines of `daemon.log` and then fails with `error: daemon failed to start` (exit 2). `daemon stop` waits up to 10 s after `shutdown`, then sends `SIGTERM` and waits up to 2 s more; `daemon run` in a second process fails with `error: another daemon is already running`. IPC results: `ping` → `{"pong":true,"pid":N,"version":"0.1.0"}`; `shutdown` → `{"stopping":true,"pid":N}`; `reload` → `{"roots":N}`; `flush` → `{"root_id":…,"generation":…,"applied":N,"duration_ms":N}` (`root_id`/`generation` null for flush-all); `status` → `StatusPayload` (field order as in §8). `daemon::snapshot` returns `Some` only when `state.json` has a live pid and a heartbeat younger than 15 s; otherwise search summaries emit `"daemon":null`. Idle timeout default 1800 s (`SEEK_DAEMON_IDLE_SECS`, `0` = never). Non-Unix builds return `SeekError::DaemonUnsupported` (`error: daemon is not supported on this platform`, exit 2).
 
-11. **Search JSON details.** `query.target` is one of `content`, `file`, `dir`, `fuzzy`, `fuzzy_file`, `fuzzy_dir` (`Target::as_str`). `stats` is present in the summary only with `--stats`, and its fields are emitted in the order listed in `docs/cli.md` §5.4. Record field order is fixed by the structs in `src/output.rs`; `ranges` are offsets into the escaped, trimmed, windowed `text`.
+11. **Search JSON details.** `query.target` is one of `content`, `file`, `dir`, `fuzzy`, `fuzzy_file`, `fuzzy_dir` (`Target::as_str`). `stats` is present in the summary only with `--stats`, and its fields are emitted in the order listed in `docs/cli.md` §5.4. Record field order is fixed by the structs in `src/output/{json,text,snippet,writer}.rs`; `ranges` are offsets into the escaped, trimmed, windowed `text`.
 
 12. **Index `meta` in `index status --json`.** The JSON object embeds the complete `GenerationMeta` (including `policy`) as `roots[].meta`, and `data_dir`; `index list --json` is a compact `{"roots":[…]}` document with `null` for fields unavailable on non-`ok` roots.
 
@@ -849,3 +946,7 @@ The plan above is kept as the engineering record. This section lists the places 
 14. **`unsafe` is confined to three `libc::kill` wrappers (§10 said "no `unsafe` expected").** `grep -rn unsafe src/` finds three blocks, all in `src/daemon/client.rs`, each with a `// SAFETY:` comment and no pointer or memory access: `pid_alive` (`kill(pid, 0)` existence/permission probe; `EPERM` counts as alive), `terminate_process` (`SIGTERM`, only after `daemon stop`'s 10 s graceful wait) and `kill_process` (`SIGKILL`, used by test guards). `pid` is validated to `1..=i32::MAX` before each call; non-Unix builds compile no-op stubs. `docs/security.md` §10 and the README document this precisely.
 
 15. **Security hardening details verified against the source.** `SEEK_DATA_DIR` must be absolute; a relative value fails with `error: SEEK_DATA_DIR must be an absolute path: '<value>'` (exit 2). Explicit `--threads N` is clamped to `1..=256` (`config::MAX_THREADS`) for searches, `index add`/`index rebuild` and the rayon pool; auto remains `available_parallelism()` clamped to `1..=32`; `--stats` reports `opts.effective_threads()` (the clamped value). `index add` and `index rebuild` print the `--include-sensitive` warning once to stderr before building. Corrupt index data never panics: posting lists are decoded lazily and every doc id is bounds-checked against `files.bin`'s doc count, out-of-range ids are reported as corrupt (`auto` falls back to scan with a warning, strict `--mode indexed` exits 2 with a rebuild hint), and `files.bin` accessors are panic-free for bad ids. Reverse `--follow`: a query without `--follow` against an index built with `--follow` is allowed but rejects candidates reached through symlinked ancestor directories (and symlink final components) so it matches a direct scan. Management command output (`index add/list/status/remove/clear`, `daemon start/status`), daemon log tails and fatal `error:` messages are escaped with `escape_text`/`escape_display`. JSON fuzzy `positions` are remapped into the emitted escaped `path` by `escape_display_remap_positions`. The watcher → indexer channel is bounded (4096 messages; overflow escalates to a root rescan) and the debouncer collapses a pending set of 100,000 distinct paths into `RescanRoot`. Daemon IPC connections remain served serially by the control loop (documented in `docs/security.md` §8).
+
+16. **Module refactor (folder modules + facade re-exports).** The 15 largest modules were split into folder modules; each folder keeps a small `mod.rs` that re-exports the former public paths (e.g. `search::Engine`, `search::SearchOptions`, `scanner::walk_builder`, `output::Writer`, `storage::files::FilesTable`, `indexer::build_index`, `indexer::reconcile`, `daemon::run_command`, `daemon::snapshot`, `cli::SearchArgs`, `policy::IndexPolicy`, `tui::app::{App, AppEvent, Command}`). Function and type names are unchanged. §1 lists the current tree; the largest file is `src/scanner/scan.rs` (581 lines). §12's per-package file lists are the historical engineering record and still name the original single-file modules; the layout in §1 supersedes them. The prose in §2–§10 was re-pointed to the new submodules where it names a file a reader would open.
+
+17. **Review fixes verified against the source (all folded into §2–§9 above).** (a) *Explicit PATH is the filtering root*: reconcile walks from `scope.root_rel()`, `ScopeFilter` roots `PathFilter` at the scope directory (or skips it for a single-file scope, applying depth-0 basename/symlink/ext/size rules only), and `scope_ancestors_are_real_dirs` checks only components below the scope root; `auto`/`indexed` therefore match `scan` for `PATH`s inside hidden/ignored/default-skip directories. (b) *Regex non-empty language*: `RegexMatcher::new` transforms the parsed HIR (`search/regex.rs::non_empty_hir`, via `regex-syntax 0.8`) so zero-length alternatives (`^|TODO`, `x*|word`, `\b|error`) cannot swallow a following match; zero-length matches are still discarded after matching as a backstop. (c) *`limit_reached`*: `scanner::LimitState` sets `reached` only when `try_reserve()` fails (a result is actually suppressed); `Stats::limit_reached` and `RunSummary::limit_reached` mirror it, and fuzzy computes it as `opts.limit > 0 && total_matches > selected`. (d) *Multi-root strict snapshot*: `Freshness::Snapshot(Option<SnapshotInfo>)`; differing per-root generations yield `Snapshot(None)` (JSON `"freshness":"snapshot"`, `"snapshot":null`, no `| snapshot: …` text segment); equal generations share the first root's record. (e) *Corrupt-index recovery*: `generation::next_generation` treats an unparseable/missing `current` as 0 and takes the max over `gen-*` dirs so `index rebuild`/daemon rebuild always publish `max+1`; readers still report `Corrupt`/`Missing`; `files.bin` and `trigrams.bin` headers are parsed with overflow-checked arithmetic and length/bounds validation before allocation. (f) *Daemon startup*: `daemon start` serializes on `daemon/daemon.start.lock` (polled ≤ 15 s) across liveness check, stale cleanup, spawn and readiness; a startup reconcile publish that hits `IndexBusy` transitions `Building → Watching` and retries via `publish_retry_at`. (g) *`index remove`/`clear`*: entries whose root lock or directory removal fails stay enrolled and the registry is persisted for successful removals only (exit 2). (h) *Indexed verification streaming*: `search/indexed/verify.rs` streams events through a bounded channel, checks limit/cancel per match, and drops context once the budget is full (identical results to scan). (i) *TUI*: preview results are `seq`-guarded (`App::preview_seq`) and `TerminalGuard::reactivate` restores on partial failure (the TUI aborts rather than drawing into a non-raw terminal).

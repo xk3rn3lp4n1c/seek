@@ -1,6 +1,6 @@
 # Seek security & privacy
 
-Seek is a local-first developer search tool. This page describes what it stores, where, what it deliberately excludes, what it does **not** protect you from, and how to reduce risk. It reflects the 0.1.0 implementation (`src/policy.rs`, `src/config.rs`, `src/output.rs`, `src/storage/*`, `src/daemon/*`).
+Seek is a local-first developer search tool. This page describes what it stores, where, what it deliberately excludes, what it does **not** protect you from, and how to reduce risk. It reflects the 0.1.0 implementation (`src/policy/`, `src/config.rs`, `src/output/`, `src/storage/` (`files/`, `trigrams/`, `generation/`, `lock.rs`), `src/daemon/`, `src/scanner/`).
 
 **One-sentence version:** Seek never sends anything over the network, excludes many common secret-bearing files by default and keeps its data directory private to your user, but it is a search tool, not a secret scanner — anything inside the directories you search (or enroll in an index) can be found, printed in results, and (as paths, metadata and trigram postings) stored in the index.
 
@@ -34,7 +34,7 @@ Set `SEEK_DATA_DIR` to override the location (it must be an absolute path: relat
 | `roots/<root_id>/gen-NNNNNNNNNN/files.bin` | Every indexed **file and directory path** (root-relative), plus each file's size, modification time and a "has trigrams" flag |
 | `roots/<root_id>/gen-NNNNNNNNNN/trigrams.bin` | Sorted index of every distinct 3-byte sequence in indexed file contents and, for each, the list of document ids that contain it |
 | `locks/roots.lock`, `locks/root-<id>.lock` | Advisory writer lock files (empty) |
-| `daemon/daemon.lock`, `daemon/daemon.pid` | Singleton lock and process id |
+| `daemon/daemon.lock`, `daemon/daemon.start.lock`, `daemon/daemon.pid` | Singleton lock, start-serialization lock and process id |
 | `daemon/state.json` | Daemon heartbeat: pid, version, timestamps, per-root state, generation, pending count, last error |
 | `daemon/daemon.log` | Daemon diagnostics (tracing output), truncated on each `daemon start` |
 | `daemon/seek.sock` | IPC Unix-domain socket (Unix only) |
@@ -73,7 +73,7 @@ Filtering is applied identically to direct scans, index builds and reconciliatio
 
 ### 3.1 Ignore-file semantics
 
-Seek uses git's ignore syntax with a hybrid repository rule (`src/scanner.rs::in_git_repo`, `configure_walk_builder`):
+Seek uses git's ignore syntax with a hybrid repository rule (`src/scanner/walk.rs::in_git_repo`, `configure_walk_builder`):
 
 - **Inside a Git repository** (a `.git` directory *or* file exists at the search root or any of its ancestors): the repository's `.gitignore` files apply with ripgrep-style semantics — searching a subdirectory of a repository still honours the repository-root `.gitignore` (and nested ones on the way down). Parent directories above the repository are never consulted.
 - **Outside any Git repository:** ignore files at or below the search root apply (including the search root's own `.gitignore`, `.ignore` and `.seekignore`), but ignore files in ancestor directories above the root are **not** loaded. This prevents, for example, a `*` in a home-directory `.gitignore` from silently hiding a whole project.
@@ -108,7 +108,7 @@ secrets.yml  secrets.yaml  secrets.json  service-account.json
 | Key/certificate/secret stores (suffix) | `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.ppk` | anything else |
 | SSH key prefixes | `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*` | any `*.pub` (e.g. `id_rsa.pub`) |
 
-The exact lists live in `src/policy.rs` (`SENSITIVE_DIRS`, `SENSITIVE_FILE_NAMES`, `SENSITIVE_FILE_SUFFIXES`, `SENSITIVE_KEY_PREFIXES`, `ENV_ALLOWED_SUFFIXES`) and are covered by unit tests.
+The exact lists live in `src/policy/lists.rs` (`SENSITIVE_DIRS`, `SENSITIVE_FILE_NAMES`, `SENSITIVE_FILE_SUFFIXES`, `SENSITIVE_KEY_PREFIXES`, `ENV_ALLOWED_SUFFIXES`) and are covered by unit tests.
 
 Remember that the hidden filter is separate: `.env` and `.ssh/` are dotfiles, so `--include-sensitive` **alone** does not search them — you need `--hidden --include-sensitive`. `--no-ignore` does not imply `--hidden`.
 
@@ -187,7 +187,7 @@ It can also over-exclude harmless files (`*.key` named non-key files, `credentia
 
 ## 7. Terminal output, escaping and binary data
 
-Search output frequently contains attacker-influenced text (file names and contents of repositories you did not write). Seek escapes it before it reaches a terminal or a JSON stream (`src/output.rs::escape_display`, shared by text output, JSON, warnings, the TUI, management command output (`index add/list/status/remove/clear`, `daemon start/status`), daemon log tails and fatal `error:` messages):
+Search output frequently contains attacker-influenced text (file names and contents of repositories you did not write). Seek escapes it before it reaches a terminal or a JSON stream (`src/output/snippet.rs::escape_display`, shared by text output, JSON, warnings, the TUI, management command output (`index add/list/status/remove/clear`, `daemon start/status`), daemon log tails and fatal `error:` messages):
 
 - UTF-8 decoding is lossy: invalid bytes become `U+FFFD`.
 - Every Unicode control character becomes `\xNN` (code point ≤ U+007F, e.g. ESC → `\x1B`, DEL → `\x7F`) or `\u{NNNN}` (for example NEL `U+0085` → `\u{0085}`).
@@ -234,7 +234,7 @@ Confirmation answers are read from stdin; only `y`/`yes` (case-insensitive) conf
 - The crate is **safe Rust apart from three audited calls in one file**. `grep -rn unsafe src/` finds exactly three `unsafe` blocks, all in `src/daemon/client.rs`, all Unix-only and all plain `libc::kill(pid, sig)` calls: `pid_alive` (`kill(pid, 0)`, an existence/permission probe that delivers no signal and treats `EPERM` as alive), `terminate_process` (`SIGTERM`, used by `daemon stop` only after its graceful wait times out) and `kill_process` (`SIGKILL`, used only by test guards). Each has a `// SAFETY:` comment; `pid` is validated to `1..=i32::MAX` before the call and no pointers or memory are involved. Non-Unix builds compile stubs that return `false`. Any future `unsafe` must be isolated and justified the same way.
 - Dependencies that touch OS interfaces — `ignore` (directory traversal, hidden/ignore handling), `notify` (file watching), `ratatui`/`crossterm` (terminal control), `dirs` (data directory) — encapsulate their own `unsafe` internally and are used through their safe APIs only. `libc` (Unix only) is used solely for the three `kill` calls listed above.
 - Performance-sensitive operations use safe crates rather than hand-written SIMD: `memchr`/`memmem` for literal search, `regex` for regular expressions, `rayon` for parallelism, `blake3` for root ids.
-- Index files are validated on every load (magic bytes, versions, lengths, bounds, path validity, sort order, posting counts against `meta.json`). Posting lists are decoded lazily, and every decoded doc id is bounds-checked against `files.bin`'s doc count before it is used (out-of-range ids are reported as `corrupt index`, not asserted on); `files.bin` accessors are also panic-free for bad ids. A corrupt file never yields results and never panics: strict `--mode indexed` exits 2 with a rebuild hint, `auto` falls back to direct scan with a warning. `daemon.log` tail output after a failed `daemon start` reads at most the last 64 KiB and escapes each line.
+- Index files are validated on every load (magic bytes, versions, lengths, bounds, path validity, sort order, posting counts against `meta.json`); all header count/offset arithmetic is overflow-checked and each computed region is checked against the actual file length before any allocation, so malformed `files.bin`/`trigrams.bin` headers are rejected as `IndexCorrupt` (never a panic or oversized allocation). Posting lists are decoded lazily, and every decoded doc id is bounds-checked against `files.bin`'s doc count before it is used (out-of-range ids are reported as `corrupt index`, not asserted on); `files.bin` accessors are also panic-free for bad ids. A corrupt file never yields results and never panics: strict `--mode indexed` exits 2 with a rebuild hint, `auto` falls back to direct scan with a warning. Readers never repair; `index rebuild` (or a daemon rebuild) recovers a corrupt or unparseable `current` pointer by publishing generation `max(existing gen-*) + 1`, treating the bad pointer as 0. `daemon.log` tail output after a failed `daemon start` reads at most the last 64 KiB and escapes each line.
 - The watcher → indexer channel is bounded (4096 messages); overflow drops fine-grained events and enqueues a whole-root rescan, and each root's debouncer collapses a pending set of 100 000 distinct paths into a root rescan.
 - Parser, formatter and state-machine logic (CLI, TUI `App::update`, index readers) is covered by unit and integration tests in `tests/`.
 
