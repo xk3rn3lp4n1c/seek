@@ -123,14 +123,29 @@ pub fn scope_for_path(enrolled_root: &Path, canonical: &Path, file_only: bool) -
 
 /// Execute a `seek index ...` subcommand and return the process exit code.
 pub fn run_command(action: &IndexAction) -> Result<i32> {
-    match action {
+    let result = match action {
         IndexAction::Add { paths, policy } => index_add(paths, policy),
         IndexAction::List { json } => index_list(*json),
         IndexAction::Status { path, json } => index_status(path.as_deref(), *json),
         IndexAction::Rebuild { path, policy } => index_rebuild(path.as_deref(), policy),
         IndexAction::Remove { paths, yes } => index_remove(paths, *yes),
         IndexAction::Clear { yes } => index_clear(*yes),
+    };
+    // Mutating commands notify a running daemon best-effort (architecture §2.6,
+    // §8: `reload` after add/rebuild/remove/clear). Failures are ignored.
+    if result.is_ok()
+        && matches!(
+            action,
+            IndexAction::Add { .. }
+                | IndexAction::Rebuild { .. }
+                | IndexAction::Remove { .. }
+                | IndexAction::Clear { .. }
+        )
+        && let Ok(paths) = AppPaths::resolve()
+    {
+        crate::daemon::notify_reload(&paths);
     }
+    result
 }
 
 fn effective_threads(requested: usize) -> usize {

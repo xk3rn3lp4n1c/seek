@@ -90,6 +90,10 @@ pub enum SeekError {
     #[error("{0} is not implemented yet")]
     NotImplemented(&'static str),
 
+    /// Daemon commands are only available on Unix platforms (architecture §2.6, §10).
+    #[error("daemon is not supported on this platform")]
+    DaemonUnsupported,
+
     #[error("{}: {source}", .path.display())]
     Io {
         path: PathBuf,
@@ -112,3 +116,15 @@ impl SeekError {
 }
 
 pub type Result<T> = std::result::Result<T, SeekError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_unsupported_contract() {
+        let err = SeekError::DaemonUnsupported;
+        assert_eq!(err.to_string(), "daemon is not supported on this platform");
+        assert_eq!(err.exit_code(), 2);
+    }
+}

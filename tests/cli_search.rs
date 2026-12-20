@@ -1258,18 +1258,13 @@ fn stage_stubs_error_with_exit_code_2() {
     repo.write("a.txt", "needle\n");
 
     // WP2 implements index/fuzzy/global/indexed; WP4 implements the TUI
-    // (so `--interactive` errors in a non-interactive test runner), while
-    // WP3 (daemon) remains a stub.
-    let cases: &[(&[&str], &str)] = &[
-        (
-            &["--interactive"],
-            "--interactive requires an interactive terminal",
-        ),
-        (&["daemon", "start"], "seek daemon is not implemented yet"),
-        (&["daemon", "status"], "seek daemon is not implemented yet"),
-        (&["daemon", "stop"], "seek daemon is not implemented yet"),
-        (&["daemon", "run"], "seek daemon is not implemented yet"),
-    ];
+    // (so `--interactive` errors in a non-interactive test runner). The daemon
+    // is implemented by WP3 and covered by tests/watcher_daemon.rs; here we
+    // only check the non-running daemon status/stop contract.
+    let cases: &[(&[&str], &str)] = &[(
+        &["--interactive"],
+        "--interactive requires an interactive terminal",
+    )];
     for (args, expected) in cases {
         let out = repo.run(args);
         assert_eq!(code(&out), 2, "{args:?} should exit 2");
@@ -1280,6 +1275,20 @@ fn stage_stubs_error_with_exit_code_2() {
             "{args:?} stderr {err:?} should contain {expected:?}"
         );
     }
+
+    // `daemon status` without a running daemon: exit 1 and a clear message.
+    let out = repo.run(&["daemon", "status"]);
+    assert_eq!(code(&out), 1, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "daemon: not running\n");
+    assert_eq!(stderr(&out), "");
+    let out = repo.run(&["daemon", "status", "--json"]);
+    assert_eq!(code(&out), 1, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "daemon: not running\n");
+    // `daemon stop` without a running daemon succeeds idempotently.
+    let out = repo.run(&["daemon", "stop"]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "daemon not running\n");
+    assert_eq!(stderr(&out), "");
 
     // `--mode indexed` on an unenrolled root is a strict-mode error.
     let out = repo.run(&["needle", "--mode", "indexed", "."]);
