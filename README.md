@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Seek — local-first developer search" width="520">
+</p>
+
 # Seek
 
 **Fast, local-first developer search for the command line.** Seek searches file contents, file names, directory names and fuzzy paths across one directory, several directories, or all of your enrolled projects — with fresh direct scans, an optional persistent index whose matches are always verified against the files on disk, a background index daemon, and an interactive terminal UI.
@@ -35,7 +39,7 @@ app/Http/Controllers/TicketController.php:4:38:public function index() { return 
 - Index management: `index add`, `list`, `status` (with metadata drift check), `rebuild`, `remove`, `clear` — with text and `--json` output.
 - Global scope: `--global` searches every enrolled root.
 - Background daemon (Unix only in 0.1.0): `daemon start|status|stop`, watches enrolled roots and applies debounced incremental updates; idle shutdown after 30 minutes by default.
-- Interactive TUI (`--interactive`): live search, preview pane, filters, editor integration.
+- Interactive TUI (`--interactive`): live search, preview pane, filters, scrollable help and warnings overlays, editor integration.
 - Output: color (auto/always/never, `NO_COLOR`), NDJSON, stats block, escaped control and bidi characters, clean broken-pipe handling.
 - Reproducible benchmarks (see [docs/benchmarks.md](docs/benchmarks.md)).
 
@@ -138,7 +142,7 @@ Indexes live in a per-user data directory, never inside your projects:
 | Linux | `$XDG_DATA_HOME/seek` (or `~/.local/share/seek`) |
 | Windows | `%LOCALAPPDATA%\seek` |
 
-Set `SEEK_DATA_DIR` to put it somewhere else.
+Set `SEEK_DATA_DIR` to put it somewhere else (it must be an absolute path; relative values are rejected with exit 2).
 
 ### Daemon (Unix only in 0.1.0)
 
@@ -344,6 +348,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 seek/
 ├── Cargo.toml, Cargo.lock
 ├── README.md, CHANGELOG.md, LICENSE, LICENSE-MIT, LICENSE-APACHE
+├── assets/logo.png          # project logo (README banner)
 ├── src/
 │   ├── main.rs, lib.rs       # entry point: Cli::parse() → seek::run(cli) → exit code
 │   ├── cli.rs                # clap definitions (search flags, index/daemon subcommands)

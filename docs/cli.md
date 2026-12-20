@@ -54,7 +54,7 @@ Rules:
 | `--include-sensitive` | | flag | off | Disable the sensitive-path denylist. Prints a warning to stderr. |
 | `--follow` | | flag | off | Follow symbolic links. |
 | `--max-file-size <SIZE>` | | size | `4M` | Skip files larger than `SIZE` (`1024`, `4K`, `4M`, `1G`; binary multiples, case-insensitive suffix; `0` = unlimited). |
-| `--threads <N>` | `-j` | integer | `0` = auto | Auto = `available_parallelism()` clamped to `1..=32`. |
+| `--threads <N>` | `-j` | integer | `0` = auto | Explicit `N` is clamped to `1..=256`. Auto = `available_parallelism()` clamped to `1..=32`. |
 | `--mode <MODE>` | | `scan` \| `indexed` \| `auto` | `auto` | Conflicts with `--interactive`. See [§4](#4-search-modes). |
 | `--global` | | flag | off | Search all enrolled roots instead of `PATH...`. Conflicts with `PATH` arguments. |
 | `--json` | | flag | off | Emit newline-delimited JSON on stdout. Conflicts with `--interactive`. |
@@ -91,7 +91,7 @@ The target is selected by flags; the first matching row wins.
 - Literal, case-sensitive: raw byte substring search. `--ignore-case` literal: ASCII-only case folding (`é` and `É` are distinct).
 - `--regex`: `regex` crate, bytes mode, Unicode on, `multi_line(false)`, `dot_matches_new_line(false)`, `crlf(false)`. Matching is evaluated per line, so `^` and `$` anchor to the line, `.` never matches a newline, and `\n` in a pattern never matches. Zero-length matches are discarded. `--regex --ignore-case` is a case-insensitive regex (Unicode-aware).
 - File-name and directory-name matching is on the basename: literal case-sensitive (bytes), literal `--ignore-case` (Unicode lowercase), or `--regex` (evaluated on the basename).
-- Fuzzy matching uses `nucleo-matcher` (fuzzy atoms, case-insensitive, smart normalization; whitespace splits atoms; no `^ $ ' !` syntax). Non-UTF-8 names are matched as lossy strings. Results are ranked by score, then shorter path, then path bytes; ties broken by candidate order. `positions` are Unicode-scalar (character) indices into the display path.
+- Fuzzy matching uses `nucleo-matcher` (fuzzy atoms, case-insensitive, smart normalization; whitespace splits atoms; no `^ $ ' !` syntax). Non-UTF-8 names are matched as lossy strings. Results are ranked by score, then shorter path, then path bytes; ties broken by candidate order. `positions` are Unicode-scalar (character) indices; in JSON they index into the emitted (escaped) `path` field (see [§5.2](#52-json-output-ndjson), [§5.3](#53-escaping)).
 - Invalid UTF-8 content is searched as bytes and rendered lossily (`U+FFFD`).
 
 ---
@@ -301,7 +301,7 @@ Every result record carries `type`, `path` (display path), `abs_path`, `root` (a
 | `root_id` | string \| null | Enrolled root id |
 | `root` | string | Absolute search root |
 | `score` | integer | Match score (higher is better) |
-| `positions` | array of integer | Ascending Unicode-scalar indices into `path` of matched characters |
+| `positions` | array of integer | Ascending Unicode-scalar indices into the emitted (escaped) `path` of matched characters; remapped when escaping expands a character (for example ESC → `\x1B`) |
 | `is_dir` | boolean | Whether the hit is a directory |
 
 #### `summary`
@@ -312,7 +312,7 @@ Every result record carries `type`, `path` (display path), `abs_path`, `root` (a
 | `results` | integer | Number of result records emitted |
 | `mode` | string | Executed strategy: `"scan"`, `"indexed"`, `"indexed+scan"` |
 | `freshness` | string | `"live"` or `"snapshot"` |
-| `limit_reached` | boolean | `true` when emission stopped because `--limit` was reached |
+| `limit_reached` | boolean | `true` when results were truncated by `--limit` |
 | `elapsed_ms` | number | Total elapsed time, rounded to 0.01 ms |
 | `query` | object | `{ "text", "target", "regex", "ignore_case", "mode", "global" }` — `target` is `content`, `file`, `dir`, `fuzzy`, `fuzzy_file` or `fuzzy_dir`; `mode` is the requested `--mode` |
 | `roots` | array | Per-root outcome, see below |
@@ -385,7 +385,7 @@ seek stats:
 
 | Line | Meaning |
 | --- | --- |
-| `mode … threads` | Strategy, freshness, whether `--limit` stopped emission, effective worker threads |
+| `mode … threads` | Strategy, freshness, whether results were limited by `--limit`, effective worker threads (an explicit `--threads N` is clamped to `1..=256`; auto is clamped to `1..=32`) |
 | `visited … searched` | Regular files/dirs that passed the walk filters; files opened and searched, and total bytes read |
 | `skipped` | Files skipped because of `--ext`, size limit, binary content (NUL byte in the first 8192 bytes), or an unreadable/IO error |
 | `pruned` | Entries excluded before opening: sensitive paths, default-skip directories, symlinks |
@@ -444,10 +444,10 @@ Index policy options (also accepted by `index rebuild`; stored in `meta.json` an
 | --- | --- | --- |
 | `--hidden` | off | Index hidden files and directories. |
 | `--no-ignore` | off | Ignore ignore files and the default-skip directory list while indexing. |
-| `--include-sensitive` | off | Also index paths the sensitive-path denylist excludes. |
+| `--include-sensitive` | off | Also index paths the sensitive-path denylist excludes. Prints the `--include-sensitive` warning once to stderr. |
 | `--follow` | off | Follow symbolic links while indexing. |
 | `--max-file-size <SIZE>` | `4M` | Skip files larger than `SIZE` (`0` = unlimited). |
-| `--threads <N>` | `0` = auto | Worker threads for the build (not stored in the policy). |
+| `--threads <N>` | `0` = auto | Worker threads for the build (not stored in the policy); explicit `N` is clamped to `1..=256`. |
 
 Output, one line per successfully added path on stdout:
 
@@ -458,6 +458,7 @@ Indexed /Users/x/Projects/sora (id 3f9c2a1b7d4e5f60) — 4210 files, 187332 trig
 - `id` is the full 16-hex root id; the size is `files.bin + trigrams.bin`; the last field is the build duration in seconds.
 - Errors for an individual path are printed as `error: …` on stderr and processing continues with the remaining paths; the exit code is 2 if any path failed.
 - While building, a progress line (`seek: indexing <path>: <phase> <visited>/<total>`) is written to stderr at most 4 times per second **only when stderr is a terminal**, and erased before exit.
+- With `--include-sensitive`, the warning `seek: warning: --include-sensitive: …` is printed once to stderr before the build starts (the same warning is printed by `index rebuild`).
 - Multiple paths are processed in argument order under the registry lock.
 - Writer locks: `index add`/`rebuild` wait up to 5 seconds for the root's writer lock (for example while the daemon is flushing that root) and then fail with `error: index busy for <root>: another seek process is updating this index (run 'seek daemon stop' if the daemon is updating it)`.
 
@@ -665,43 +666,62 @@ seek --interactive --file Controller ~/Projects/sora
 
 Requirements: stdin and stdout must be terminals and `TERM` must be set to something other than empty or `dumb`. Otherwise: `error: --interactive requires an interactive terminal (stdin and stdout must be TTYs)` or `error: --interactive requires TERM to be set to a supported terminal (not empty or 'dumb')`, exit 2. `--mode` and `--json` cannot be combined with `--interactive`.
 
-The CLI seeds the initial TUI state: the query, the paths, and the flags `--file`, `--dir`, `--fuzzy`, `--regex`, `--ignore-case`, `--ext`, `--hidden`, `--no-ignore`, `--include-sensitive`, `--follow`, `--global`, `--max-file-size`, `--context` (used for content searches), `--threads` and `--limit`. Inside the TUI the search always uses `--mode auto`; results are capped at 5000 rows (the effective limit is `min(--limit, 5000)`, or 5000 when `--limit` is 0/unset). Colors and JSON are never used inside the TUI. The TUI exits 0 on quit and always restores the terminal (including on panic and after an editor session).
+The CLI seeds the initial TUI state: the query, the paths, and the flags `--file`, `--dir`, `--fuzzy`, `--regex`, `--ignore-case`, `--ext`, `--hidden`, `--no-ignore`, `--include-sensitive`, `--follow`, `--global`, `--max-file-size`, `--context` (used for content searches), `--threads` and `--limit`. Inside the TUI the search always uses `--mode auto`; results are capped at 5000 rows. The effective limit is `min(--limit, 5000)` when `--limit` is given; when `--limit` is unset or `0`, it is 5000 for content/file/dir targets and 100 for fuzzy targets (the CLI fuzzy default, also applied when cycling into fuzzy with `Ctrl+F`). JSON is never used inside the TUI. Colors are used unless `NO_COLOR` is present in the environment, in which case all colors are disabled and styling falls back to text attributes (bold, reverse, underline) and the `▸` selection marker. The TUI exits 0 on quit and always restores the terminal (including on panic and after an editor session).
 
 ### 9.1 Layout
 
-- **Header:** query input (`> query█`) or an active prompt such as `ext> php,ts`.
-- **Body:** result list on the left and a preview pane on the right. The preview pane is hidden when the terminal is narrower than 80 columns or after `Tab` toggles it off. While the F1 help overlay is open it replaces the body.
-- **Results:** content rows show `{path}:{line}:{col}` with a dimmed snippet; fuzzy rows show the path with matched characters emphasized; directory rows end with `/`.
-- **Status bar:** `{N} results{, limit} | {strategy} | {elapsed} | {target} | flags (ci, regex, ext=…, hidden, global, follow, …) | [searching…]`.
+- **Header:** the query input (`> query█`) or an active prompt (`ext> php,ts█`). Long input is windowed horizontally around the cursor with a leading `…` when the head is scrolled out (display-width aware, so wide CJK characters count as two columns). The ext prompt shows the hint `⏎ apply · Esc cancel` on the right when the terminal is wide enough; in narrow terminals the hint is hidden.
+- **Body:** result list on the left (45 %) and preview pane on the right (55 %). The preview pane is drawn only when the terminal is at least 80 columns wide and the preview is enabled; below 80 columns it is hidden, and `Tab` does not toggle it (see §9.2). Narrower than 6 columns results fall back to single truncated lines.
+- **Error banner:** when the status is an error but results are still present (for example an editor failed to launch), the error message is rendered as an escaped, wrapped banner of up to 3 lines above the body. When there are no results, the error is rendered in the body empty-state instead. An error never blanks the previous run's strategy/elapsed in the status bar.
+- **Results:** each row starts with a 2-column selection marker (`▸ ` when selected, two spaces otherwise); the selected row also gets reverse video padded to the full pane width. Content rows show `{path}:{line}:{col}:{snippet}`:
+  - Long paths are left-elided at a `/` boundary, keeping `…/` + tail or `…basename`.
+  - When path, `:line:col:` and snippet do not fit on one line, the row uses two lines: `{elided_path}:{line}:{col}:` and an indented snippet windowed around the match (with `…` where text was cut).
+  - Matched text is bold + underlined (red when colors are enabled). Fuzzy matched characters are bold + underlined (yellow when colors are enabled); directory rows end with `/`.
+- **Status bar:** left-to-right order is `{count} | [N warnings (F2)] | [error: …] | [!include-sensitive] | [notice] | {strategy | [searching…] | ready} | [elapsed] | target | [in: <dir> (Ctrl+B back)] | [ctx/limit/threads/max-size] | flags | F1 help`.
+  - `{count}` is `{N} result(s)`, with ` (limit reached)` appended when the last summary says results were limited.
+  - `[N warnings (F2)]` appears when warnings were collected; `[error: …]` shows the first line of a transient error; `[!include-sensitive]` appears when the CLI seeded `--include-sensitive`; `[notice]` is a transient one-key message (for example the preview width hint).
+  - Strategy is `ready` when idle, `[searching…]` while debouncing/searching, or the last summary's strategy plus elapsed time. `in: <dir> (Ctrl+B back)` is shown only when the local scope differs from the default `.`.
+  - `[ctx/limit/threads/max-size]` shows only non-default CLI-seeded values (for example `ctx=3 limit=250 threads=4 max-size=8M`).
+  - `flags` lists `ci`, `regex`, `ext=…`, `hidden`, `no-ignore`, `follow`, `global` (or `flags: none`); `ext=` is omitted when the target is `dir` because `--dir` ignores extensions.
+  - Fitting: on narrow terminals the flags list is middle-ellipsized first, then lower-priority parts are dropped (flags, elapsed, seeded options, target, scope, strategy, help hint, sensitive marker, count, warnings, error, notice), and remaining text is ellipsized from the tail.
+- **Overlays:** the help (`F1`) and warnings (`F2`) overlays are centered bordered popups (up to 84×28 cells, cleared behind them) with a footer showing position and key hints; both scroll (see §9.2). The help overlay renders on top of the warnings overlay if both are open.
+- **Colors:** when `NO_COLOR` is present in the environment (any value, including empty), no foreground/background colors are emitted anywhere in the TUI; bold/reverse/underline attributes, the `▸` marker and the selected-row reverse padding remain. Otherwise paths are cyan bold, positions green bold, matches red bold underline, fuzzy matches yellow bold underline, errors light red bold, warnings yellow bold, and secondary text gray.
 
 ### 9.2 Keybindings
 
 | Key | Action |
 | --- | --- |
 | Printable characters, Backspace, Delete, Left, Right, Home, End | Edit the query (search restarts after a 120 ms debounce; clearing the query clears results) |
-| Esc | Close the help overlay; cancel an active prompt; otherwise clear the query if non-empty |
-| Enter | In a prompt: apply the extension list (empty clears it). On a content, file or fuzzy-file row: open the file in the editor at the matched line/column. On a directory row: scope the search to that directory |
-| Tab | Toggle the preview pane |
+| Paste (bracketed paste) | Insert pasted text into the query or active prompt: newlines/CR become a single space, other control characters are dropped; ignored while an overlay is open |
+| Esc | Close an open overlay; cancel an active prompt; otherwise clear the query if non-empty (inert when the query is empty) |
+| Enter | In the ext prompt: apply the comma/whitespace-separated extension list (leading `.` stripped, lowercased, deduplicated; empty input clears the list). On a content, file or fuzzy-file row: open the file in the editor at the matched line/column. On a directory (or fuzzy directory) row: scope the search to that directory (leaving global mode; the previous local scope is saved for `Ctrl+B`) |
+| Tab | Toggle the preview pane. Below 80 columns it does not toggle and flashes the notice `preview needs ≥80 cols (widen the terminal)` until the next key |
 | ↑ / Ctrl+P, ↓ / Ctrl+N | Move selection (preview loads after an 80 ms debounce) |
 | PgUp / Ctrl+U, PgDn / Ctrl+D | Move 15 rows |
-| Ctrl+F | Cycle target: content → file → dir → fuzzy → content (turning regex off when fuzzy is selected) |
+| Ctrl+F | Cycle target: content → file → dir → fuzzy → content (turning regex off when fuzzy is selected). Cycling into fuzzy uses the default fuzzy limit of 100 unless `--limit` was given (an explicit limit is kept, capped at 5000) |
 | Ctrl+R | Toggle regex; when the target is fuzzy it switches to content with regex on |
 | Ctrl+T | Toggle ignore-case |
 | Ctrl+G | Toggle global scope (all enrolled roots); the local scope is restored when turned off |
+| Ctrl+B | Go back to the previous local scope from the scope history, or to the CLI base scope when the history is empty; also leaves global mode. Other filters are untouched |
 | Ctrl+E | Edit the extension filter (`ext> php,ts`, pre-filled with the current list), Enter applies, Esc cancels |
 | Ctrl+K | Toggle hidden files |
 | Ctrl+O | Refresh: re-run the search and pick up new index generations |
 | Ctrl+W | Reset all filters and the search scope (paths) to the initial values from the command line; the query text is kept and the search re-runs |
 | F1 | Toggle the help overlay |
+| F2 | Toggle the warnings overlay (collected per-file warnings for the current search) |
 | Ctrl+C | Quit (cancels the running search and restores the terminal) |
 
-While the help overlay is open, only Esc (close), F1 (close) and Ctrl+C (quit) act.
+Overlay keys:
+
+- **Help overlay (F1):** `↑`/`↓` scroll one entry, `PgUp`/`PgDn` scroll 5 entries, `Esc` and `F1` close it, `Ctrl+C` quits. All other keys (including `F2` and paste) are swallowed while it is open.
+- **Warnings overlay (F2):** `↑`/`↓` scroll one warning, `PgUp`/`PgDn` scroll 5 warnings, `Esc` and `F2` close it, `F1` toggles help on top, `Ctrl+C` quits. All other keys (including paste) are swallowed while it is open.
 
 ### 9.3 Preview pane
 
-- **Files:** the file is read up to 256 KiB and 10,000 lines; the matching line is highlighted; tabs are expanded to 4 spaces; all text is escaped before rendering. The preview title is marked `truncated` when the file was cut, and a `… (truncated)` line is shown at the bottom of the pane.
-- **Directories:** up to 200 entry names, sorted.
+- **Files:** the file is read up to 256 KiB and 10,000 lines; the matching line is highlighted with reverse video and its match ranges are emphasized; when the highlighted line is wider than the pane it is windowed around the first match with `…` at the cut ends. Tabs are expanded to 4 spaces; all text is escaped before rendering. The preview title left-elides long paths while keeping the basename and the `(N lines[, truncated])` suffix; when the file was cut, a `… (truncated)` line is shown at the bottom of the pane.
+- **Directories:** up to 200 entry names, sorted. The title shows `(N entries[, truncated])`; when the list hits the 200-entry cap the pane shows a `… (truncated)` marker line at the bottom.
 - **Binary files:** `Binary file (<size> bytes) — preview unavailable`.
+- Preview rendering also respects `NO_COLOR`: highlighted lines and matches keep reverse/bold/underline attributes but emit no colors.
 
 ### 9.4 Editor integration
 
@@ -728,8 +748,8 @@ Line/column are only known for content matches; file-name and fuzzy hits open at
 
 | Variable | Used by | Effect |
 | --- | --- | --- |
-| `SEEK_DATA_DIR` | all commands, daemon | Overrides the data directory (registry, indexes, locks, daemon files). When unset or empty, the platform data directory is used: macOS `~/Library/Application Support/seek`, Linux `$XDG_DATA_HOME/seek` or `~/.local/share/seek`, Windows `%LOCALAPPDATA%\seek`. The daemon inherits the environment, so `SEEK_DATA_DIR` applies to it too. |
-| `NO_COLOR` | search output, TUI | When set (to any value, including an empty value) automatic color is disabled. Explicit `--color always` still colors. `--json` never colors. |
+| `SEEK_DATA_DIR` | all commands, daemon | Overrides the data directory (registry, indexes, locks, daemon files). Must be an **absolute** path; a relative value is rejected with `error: SEEK_DATA_DIR must be an absolute path: '<value>'` and exit 2. When unset or empty, the platform data directory is used: macOS `~/Library/Application Support/seek`, Linux `$XDG_DATA_HOME/seek` or `~/.local/share/seek`, Windows `%LOCALAPPDATA%\seek`. The daemon inherits the environment, so `SEEK_DATA_DIR` applies to it too. |
+| `NO_COLOR` | search output, TUI | When set (to any value, including an empty value), automatic color is disabled. In the TUI, no colors are emitted but attribute highlighting (bold/reverse/underline) and the `▸` selection marker remain. Explicit `--color always` still colors CLI output. `--json` never colors. |
 | `TERM` | search output, TUI | `TERM=dumb` (or unset) disables automatic color; the TUI refuses to start when `TERM` is unset, empty or `dumb`. |
 | `SEEK_DAEMON_IDLE_SECS` | daemon | Idle-shutdown timeout in seconds. Default `1800`; `0` disables idle shutdown. |
 | `VISUAL`, `EDITOR` | TUI | Editor used to open a result (`VISUAL` wins). |

@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **TUI usability and accessibility pass.** Width-aware, theme-aware renderer
+  (`ui::render_themed`): selected rows use a `▸` marker and reverse-video padding;
+  content rows left-elide paths and fall back to a two-line path + windowed snippet
+  layout in narrow panes; the header windows long input around the cursor; the ext
+  prompt shows an `⏎ apply · Esc cancel` hint when wide enough; errors with results
+  render as a banner above the body instead of a blank list. The status bar now
+  leads with transient state (warnings, error, notices, strategy, elapsed, scope,
+  CLI-seeded options) and middle-ellipsizes flags. `Ctrl+B` returns to the previous
+  scope (or the CLI base scope) and leaves global mode; `F2` opens a scrollable
+  warnings overlay; the help overlay scrolls with `↑`/`↓`/`PgUp`/`PgDn`; `Tab` below
+  80 columns flashes a notice instead of toggling the preview; the preview title
+  left-elides long paths and the highlighted line is windowed around the match;
+  `NO_COLOR` disables TUI colors while keeping attribute highlights and selection
+  markers; cycling into fuzzy uses the CLI default limit of 100 unless `--limit` is
+  set; bracketed paste converts newlines to a single space and drops control
+  characters.
+- **Project logo and README branding.** Added `assets/logo.png` (2172×724 PNG,
+  dark-background mark) and a centered logo header at the top of `README.md`.
+
+### Changed
+
+- **Security hardening.** `SEEK_DATA_DIR` must be an absolute path (relative values
+  exit 2); explicit `--threads` values are clamped to `1..=256` (auto unchanged at
+  `1..=32`); `index add`/`index rebuild --include-sensitive` print the warning to
+  stderr; corrupt index data (out-of-range posting doc ids, malformed headers) never
+  panics (`auto` falls back to scan, strict `indexed` exits 2 with a rebuild hint);
+  reverse `--follow` queries (without `--follow` on a `--follow` index) filter
+  symlinked ancestors; management command output, daemon log tails and fatal error
+  messages are escaped; JSON fuzzy `positions` index into the emitted escaped
+  `path`; the watcher channel is bounded (4096) and the debouncer caps pending sets
+  at 100,000 entries (escalating to a root rescan); MSRV is now declared as
+  `rust-version = "1.89"`.
 
 ## [0.1.0] - 2026-12-20
 
