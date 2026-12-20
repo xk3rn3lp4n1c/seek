@@ -340,6 +340,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 | [docs/security.md](docs/security.md) | Privacy model, what the index stores, permissions, exact sensitive/default-skip lists, escaping, IPC, residual risks |
 | [docs/architecture.md](docs/architecture.md) | Engineering record: contracts, module map, design decisions and implementation notes for 0.1.0 |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark method, dataset, measured numbers and comparisons |
+| [docs/releasing.md](docs/releasing.md) | Release checklist: pre-flight checks, version bump locations, packaging, tagging, post-release checks and rollback |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
 
 ---

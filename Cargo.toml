@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Local developer search tool: fresh direct scans, a persistent index, background daemon and interactive TUI"
+repository = "https://github.com/xk3rn3lp4n1c/seek"
+readme = "README.md"
+keywords = ["search", "grep", "cli", "index", "tui"]
+categories = ["command-line-utilities", "text-processing"]
 default-run = "seek"
 
 [lib]
