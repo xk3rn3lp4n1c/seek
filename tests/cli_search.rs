@@ -1257,10 +1257,14 @@ fn stage_stubs_error_with_exit_code_2() {
     let repo = TempRepo::new();
     repo.write("a.txt", "needle\n");
 
-    // WP2 implements index/fuzzy/global/indexed; WP3 (daemon) and WP4 (TUI)
-    // remain stubs.
+    // WP2 implements index/fuzzy/global/indexed; WP4 implements the TUI
+    // (so `--interactive` errors in a non-interactive test runner), while
+    // WP3 (daemon) remains a stub.
     let cases: &[(&[&str], &str)] = &[
-        (&["--interactive"], "interactive TUI is not implemented yet"),
+        (
+            &["--interactive"],
+            "--interactive requires an interactive terminal",
+        ),
         (&["daemon", "start"], "seek daemon is not implemented yet"),
         (&["daemon", "status"], "seek daemon is not implemented yet"),
         (&["daemon", "stop"], "seek daemon is not implemented yet"),
