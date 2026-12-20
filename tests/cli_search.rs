@@ -1260,7 +1260,10 @@ fn stage_stubs_error_with_exit_code_2() {
         (&["--global", "needle"], "not implemented yet"),
         (&["--fuzzy", "needle"], "not implemented yet"),
         (&["--fuzzy", "--file", "needle"], "not implemented yet"),
-        (&["--interactive"], "interactive TUI is not implemented yet"),
+        (
+            &["--interactive"],
+            "--interactive requires an interactive terminal",
+        ),
         (&["index", "list"], "seek index is not implemented yet"),
         (&["index", "add", "."], "seek index is not implemented yet"),
         (&["index", "status"], "seek index is not implemented yet"),
