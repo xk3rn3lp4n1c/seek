@@ -127,8 +127,12 @@ struct Runtime {
 
 impl Runtime {
     fn new(paths: &AppPaths, initial: SearchOptions, terminal: DefaultTerminal) -> Self {
+        let mut app = App::new(initial);
+        if let Ok(size) = terminal.size() {
+            app.set_viewport(size.width, size.height);
+        }
         Self {
-            app: App::new(initial),
+            app,
             search: SearchWorker::spawn(paths.clone()),
             preview: PreviewWorker::spawn(),
             terminal,
@@ -244,7 +248,10 @@ impl Runtime {
                         self.dispatch(AppEvent::Key(key));
                     }
                     Event::Paste(text) => self.dispatch(AppEvent::Paste(text)),
-                    Event::Resize(_, _) => self.dispatch(AppEvent::Resize),
+                    Event::Resize(cols, rows) => {
+                        self.app.set_viewport(cols, rows);
+                        self.dispatch(AppEvent::Resize);
+                    }
                     _ => {}
                 }
             }

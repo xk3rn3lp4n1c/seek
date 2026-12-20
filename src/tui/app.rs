@@ -9,12 +9,15 @@ use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::config::FUZZY_DEFAULT_LIMIT;
 use crate::output::{SnippetView, format_snippet};
 use crate::search::{
     ColorMode, DirEvent, EventSource, FileEvent, FuzzyEvent, MatchEvent, RunSummary, SearchEvent,
     SearchMode, SearchOptions, Target,
 };
 use crate::storage::RootId;
+
+use super::ui::HELP_ENTRY_COUNT;
 
 /// Maximum number of result rows kept by the TUI (also caps `opts.limit`).
 pub const TUI_RESULT_CAP: usize = 5000;
@@ -26,8 +29,16 @@ pub const PREVIEW_DEBOUNCE_MS: u64 = 80;
 pub const TICK_MS: u64 = 30;
 /// Rows moved by PgUp/PgDn (and Ctrl+U/Ctrl+D).
 pub const PAGE_ROWS: usize = 15;
-/// Maximum number of warning messages retained for the status bar.
+/// Maximum number of warning messages retained for the warnings overlay.
 pub const MAX_WARNINGS: usize = 20;
+/// Entries moved by PgUp/PgDn inside the help and warnings overlays.
+pub const OVERLAY_PAGE_ENTRIES: usize = 5;
+/// Default terminal width assumed before the runtime reports the real size.
+pub const DEFAULT_VIEWPORT_WIDTH: u16 = 120;
+/// Default terminal height assumed before the runtime reports the real size.
+pub const DEFAULT_VIEWPORT_HEIGHT: u16 = 30;
+/// Minimum terminal width for the preview pane to be shown.
+pub const PREVIEW_MIN_COLS: u16 = 80;
 
 // ── Events, updates, commands ───────────────────────────────────────────────
 
@@ -118,9 +129,25 @@ impl InputState {
         true
     }
 
-    /// Insert pasted text, dropping control characters (including newlines).
+    /// Insert pasted text: newlines (including CRLF) become a single space and
+    /// other control characters are dropped.
     pub fn insert_str(&mut self, input: &str) -> bool {
-        let filtered: String = input.chars().filter(|c| !c.is_control()).collect();
+        let mut filtered = String::with_capacity(input.len());
+        let mut pending_space = false;
+        for ch in input.chars() {
+            if ch == '\n' || ch == '\r' {
+                pending_space = !filtered.is_empty();
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if pending_space {
+                filtered.push(' ');
+                pending_space = false;
+            }
+            filtered.push(ch);
+        }
         if filtered.is_empty() {
             return false;
         }
@@ -215,12 +242,15 @@ impl FilterState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeState {
     pub local_paths: Vec<PathBuf>,
+    /// Previous local scopes pushed by scoping into directories (Ctrl+B pops).
+    pub history: Vec<Vec<PathBuf>>,
 }
 
 impl ScopeState {
     pub fn from_options(opts: &SearchOptions) -> Self {
         Self {
             local_paths: opts.paths.clone(),
+            history: Vec::new(),
         }
     }
 }
@@ -414,6 +444,21 @@ pub struct App {
     pub warnings: Vec<String>,
     /// Nominal result-list viewport used to adjust `scroll` (default [`PAGE_ROWS`]).
     pub viewport_rows: usize,
+    /// Last completed run summary, kept so a transient error does not blank
+    /// the strategy/elapsed segments of the status bar.
+    pub last_summary: Option<RunSummary>,
+    /// Warnings overlay visibility (F2).
+    pub show_warnings: bool,
+    /// First warning entry shown in the warnings overlay.
+    pub warnings_scroll: usize,
+    /// First help entry shown in the help overlay.
+    pub help_scroll: usize,
+    /// Transient status-bar notice (for example a preview width hint).
+    pub notice: Option<String>,
+    /// Last known terminal width in columns (updated by the runtime).
+    pub viewport_width: u16,
+    /// Last known terminal height in rows (updated by the runtime).
+    pub viewport_height: u16,
 }
 
 impl App {
@@ -448,7 +493,33 @@ impl App {
             preview_accepting: true,
             warnings: Vec::new(),
             viewport_rows: PAGE_ROWS,
+            last_summary: None,
+            show_warnings: false,
+            warnings_scroll: 0,
+            help_scroll: 0,
+            notice: None,
+            viewport_width: DEFAULT_VIEWPORT_WIDTH,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
         }
+    }
+
+    /// Record the terminal size (called by the runtime at startup and on resize).
+    pub fn set_viewport(&mut self, width: u16, height: u16) {
+        self.viewport_width = width;
+        self.viewport_height = height;
+        if !self.preview_visible() {
+            self.preview_due_ms = None;
+        } else if !self.results.is_empty()
+            && matches!(self.preview, PreviewState::Empty)
+            && self.preview_due_ms.is_none()
+        {
+            self.schedule_preview();
+        }
+    }
+
+    /// Whether the preview pane is both enabled and visible at the current width.
+    pub fn preview_visible(&self) -> bool {
+        self.preview_enabled && self.viewport_width >= PREVIEW_MIN_COLS
     }
 
     /// Search options for the current query and filter state.
@@ -483,8 +554,16 @@ impl App {
         opts.json = false;
         opts.stats = false;
         opts.color = ColorMode::Never;
-        opts.limit = if self.base.limit == 0 {
+        // Cycling into fuzzy mid-session uses the same default limit as
+        // `--fuzzy` on the CLI (100); an explicit `--limit` wins, capped by the
+        // TUI result cap.
+        let default_limit = if self.filters.target.is_fuzzy() {
+            FUZZY_DEFAULT_LIMIT
+        } else {
             TUI_RESULT_CAP
+        };
+        opts.limit = if self.base.limit == 0 {
+            default_limit.min(TUI_RESULT_CAP)
         } else {
             self.base.limit.min(TUI_RESULT_CAP)
         };
@@ -509,7 +588,8 @@ impl App {
         match ev {
             AppEvent::Key(key) => self.handle_key(key, &mut cmds),
             AppEvent::Paste(text) => {
-                if self.show_help {
+                self.notice = None;
+                if self.show_help || self.show_warnings {
                     return cmds;
                 }
                 if self.input.insert_str(&text) {
@@ -520,7 +600,7 @@ impl App {
             AppEvent::Tick => self.on_tick(&mut cmds),
             AppEvent::SearchUpdate(update) => self.on_update(update),
             AppEvent::Preview(state) => {
-                if self.preview_accepting && self.preview_enabled {
+                if self.preview_accepting && self.preview_visible() {
                     self.preview = state;
                 }
             }
@@ -533,6 +613,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent, cmds: &mut Vec<Command>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        self.notice = None;
 
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             self.query_due_ms = None;
@@ -542,11 +623,48 @@ impl App {
         }
         if key.code == KeyCode::F(1) {
             self.show_help = !self.show_help;
+            if self.show_help {
+                self.help_scroll = 0;
+            }
             return;
         }
         if self.show_help {
-            if key.code == KeyCode::Esc {
-                self.show_help = false;
+            let max = HELP_ENTRY_COUNT.saturating_sub(1);
+            match key.code {
+                KeyCode::Esc => self.show_help = false,
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll = (self.help_scroll + 1).min(max),
+                KeyCode::PageUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(OVERLAY_PAGE_ENTRIES);
+                }
+                KeyCode::PageDown => {
+                    self.help_scroll = (self.help_scroll + OVERLAY_PAGE_ENTRIES).min(max);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::F(2) {
+            self.show_warnings = !self.show_warnings;
+            if self.show_warnings {
+                self.warnings_scroll = 0;
+            }
+            return;
+        }
+        if self.show_warnings {
+            let max = self.warnings.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc => self.show_warnings = false,
+                KeyCode::Up => self.warnings_scroll = self.warnings_scroll.saturating_sub(1),
+                KeyCode::Down => self.warnings_scroll = (self.warnings_scroll + 1).min(max),
+                KeyCode::PageUp => {
+                    self.warnings_scroll =
+                        self.warnings_scroll.saturating_sub(OVERLAY_PAGE_ENTRIES);
+                }
+                KeyCode::PageDown => {
+                    self.warnings_scroll = (self.warnings_scroll + OVERLAY_PAGE_ENTRIES).min(max);
+                }
+                _ => {}
             }
             return;
         }
@@ -564,6 +682,7 @@ impl App {
                 KeyCode::Char('r') | KeyCode::Char('R') => self.toggle_regex(cmds),
                 KeyCode::Char('t') | KeyCode::Char('T') => self.toggle_ignore_case(cmds),
                 KeyCode::Char('g') | KeyCode::Char('G') => self.toggle_global(cmds),
+                KeyCode::Char('b') | KeyCode::Char('B') => self.scope_back(cmds),
                 KeyCode::Char('e') | KeyCode::Char('E') => self.open_ext_prompt(),
                 KeyCode::Char('k') | KeyCode::Char('K') => self.toggle_hidden(cmds),
                 KeyCode::Char('o') | KeyCode::Char('O') => self.refresh(cmds),
@@ -621,6 +740,8 @@ impl App {
             }
         } else {
             self.query_due_ms = Some(self.clock_ms.saturating_add(QUERY_DEBOUNCE_MS));
+            // Show the searching state from the moment the debounce starts.
+            self.status = StatusState::Searching;
         }
     }
 
@@ -651,6 +772,10 @@ impl App {
             return;
         };
         if row.is_dir {
+            let current = self.scope.local_paths.clone();
+            if self.scope.history.last() != Some(&current) {
+                self.scope.history.push(current);
+            }
             self.scope.local_paths = vec![row.abs.clone()];
             self.filters.global = false;
             self.start_search_immediate(cmds);
@@ -699,12 +824,18 @@ impl App {
     }
 
     fn schedule_preview(&mut self) {
-        if self.preview_enabled && !self.results.is_empty() {
+        if self.preview_visible() && !self.results.is_empty() {
             self.preview_due_ms = Some(self.clock_ms.saturating_add(PREVIEW_DEBOUNCE_MS));
         }
     }
 
     fn toggle_preview(&mut self) {
+        if self.viewport_width < PREVIEW_MIN_COLS {
+            self.notice = Some(format!(
+                "preview needs ≥{PREVIEW_MIN_COLS} cols (widen the terminal)"
+            ));
+            return;
+        }
         self.preview_enabled = !self.preview_enabled;
         if self.preview_enabled {
             self.preview_accepting = false;
@@ -725,7 +856,7 @@ impl App {
     }
 
     fn make_preview_command(&mut self) -> Option<Command> {
-        if !self.preview_enabled {
+        if !self.preview_visible() {
             return None;
         }
         let Some((path, line, ranges)) = self.selected_preview_request() else {
@@ -772,6 +903,8 @@ impl App {
         self.selected = 0;
         self.scroll = 0;
         self.warnings.clear();
+        self.warnings_scroll = 0;
+        self.last_summary = None;
         self.preview = PreviewState::Empty;
         self.preview_accepting = false;
         self.status = StatusState::Searching;
@@ -787,6 +920,8 @@ impl App {
         self.selected = 0;
         self.scroll = 0;
         self.warnings.clear();
+        self.warnings_scroll = 0;
+        self.last_summary = None;
         self.preview = PreviewState::Empty;
         self.preview_accepting = false;
         self.status = StatusState::Idle;
@@ -829,6 +964,38 @@ impl App {
     fn toggle_hidden(&mut self, cmds: &mut Vec<Command>) {
         self.filters.hidden = !self.filters.hidden;
         self.start_search_immediate(cmds);
+    }
+
+    /// Ctrl+B: leave global mode and restore the previous (or CLI base) local
+    /// scope without touching the other filters.
+    fn scope_back(&mut self, cmds: &mut Vec<Command>) {
+        let base_paths = if self.base.paths.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            self.base.paths.clone()
+        };
+        let current_effective = if self.scope.local_paths.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            self.scope.local_paths.clone()
+        };
+        let mut changed = false;
+        if self.filters.global {
+            self.filters.global = false;
+            changed = true;
+        }
+        if let Some(previous) = self.scope.history.pop() {
+            if previous != self.scope.local_paths {
+                self.scope.local_paths = previous;
+                changed = true;
+            }
+        } else if current_effective != base_paths {
+            self.scope.local_paths = base_paths;
+            changed = true;
+        }
+        if changed {
+            self.start_search_immediate(cmds);
+        }
     }
 
     fn open_ext_prompt(&mut self) {
@@ -896,13 +1063,14 @@ impl App {
                 if seq != self.seq {
                     return;
                 }
+                self.last_summary = Some(summary.clone());
                 self.status = StatusState::Done(summary);
                 if self.results.is_empty() {
                     self.preview = PreviewState::Empty;
                     self.preview_due_ms = None;
                 } else if matches!(self.preview, PreviewState::Empty)
                     && self.preview_due_ms.is_none()
-                    && self.preview_enabled
+                    && self.preview_visible()
                 {
                     self.schedule_preview();
                 }
@@ -912,6 +1080,7 @@ impl App {
                     return;
                 }
                 self.status = StatusState::Error(message);
+                self.last_summary = None;
                 self.results.clear();
                 self.selected = 0;
                 self.scroll = 0;
@@ -954,10 +1123,11 @@ impl App {
 /// `(path, line, ranges)` describing the preview for the selected row.
 pub type PreviewTarget = (PathBuf, Option<u64>, Vec<(u32, u32)>);
 
-/// Parse the ext prompt input (`php,ts` / `.PHP, ts`) like `--ext`.
+/// Parse the ext prompt input (`php,ts` / `.PHP, ts` / `php ts`) like `--ext`.
+/// Tokens may be separated by commas and/or whitespace.
 pub fn parse_ext_list(input: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in input.split(',') {
+    for part in input.split(|c: char| c == ',' || c.is_whitespace()) {
         let trimmed = part.trim();
         let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed).trim();
         if trimmed.is_empty() {

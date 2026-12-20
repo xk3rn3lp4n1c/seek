@@ -207,6 +207,16 @@ fn render_text(app: &App, width: u16, height: u16) -> String {
     render_buffer(app, width, height).0
 }
 
+fn render_themed_buffer(app: &App, width: u16, height: u16, theme: &ui::Theme) -> (String, Buffer) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| ui::render_themed(frame, app, theme))
+        .expect("draw frame");
+    let buffer = terminal.backend().buffer().clone();
+    (buffer_text(&buffer), buffer)
+}
+
 /// Locate the row containing `needle` and the x offset (in cells) of the
 /// first occurrence of `symbol` within that row.
 fn cell_for(buffer: &Buffer, needle: &str, symbol: &str) -> Option<(u16, u16)> {
@@ -311,9 +321,15 @@ fn paste_filters_control_characters() {
     let mut app = App::new(base_options());
     let cmds = app.update(AppEvent::Paste("hello\nworld\t!".to_string()));
     assert!(cmds.is_empty());
-    assert_eq!(app.input.text, "helloworld!");
+    // Newlines become a single space; other control characters are dropped.
+    assert_eq!(app.input.text, "hello world!");
     let cmds = ticks(&mut app, 4);
-    assert_eq!(start_of(&cmds).1.query, "helloworld!");
+    assert_eq!(start_of(&cmds).1.query, "hello world!");
+
+    // CRLF counts as one line break and other control bytes never survive.
+    let mut app = App::new(base_options());
+    app.update(AppEvent::Paste("one\r\ntwo\x07three".to_string()));
+    assert_eq!(app.input.text, "one twothree");
 }
 
 #[test]
@@ -907,7 +923,7 @@ fn render_status_flags_and_searching_indicator() {
     let text = render_text(&app, 120, 24);
     assert!(
         text.contains(
-            "0 results | - | - | file | flags: ci regex ext=php,ts hidden global | [searching…]"
+            "0 results | [searching…] | file | flags: ci regex ext=php,ts hidden global | F1 help"
         ),
         "status bar missing:\n{text}"
     );
@@ -1592,4 +1608,643 @@ fn worker_cancel_and_superseding_searches_stay_responsive() {
         }
     }
     assert!(final_done, "worker unusable after cancel");
+}
+
+// ── UX / accessibility fixes (H1–H3, M1–M11, L1–L12) ────────────────────────
+
+fn long_match_event() -> SearchEvent {
+    match_event(
+        "src/app/Http/Controllers/TicketController.php",
+        17,
+        5,
+        b"let ticket = needle;",
+        vec![(13, 19)],
+    )
+}
+
+#[test]
+fn content_rows_keep_line_col_snippet_and_highlight_at_narrow_widths() {
+    let mut app = app_with_results(vec![long_match_event()]);
+    app.preview_enabled = true;
+    for (w, h) in [(40u16, 12u16), (60, 18), (80, 24), (120, 30)] {
+        let (text, buffer) = render_buffer(&app, w, h);
+        let lines: Vec<&str> = text.lines().collect();
+        let pos_line = lines
+            .iter()
+            .find(|line| line.contains("17:5"))
+            .unwrap_or_else(|| panic!("line:col hidden at {w}x{h}:\n{text}"));
+        assert!(
+            pos_line.contains("TicketController.php"),
+            "basename lost from the :line:col line at {w}x{h}: {pos_line:?}\n{text}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("needle")),
+            "snippet hidden at {w}x{h}:\n{text}"
+        );
+        let (nx, ny) = cell_for(&buffer, "let ticket = needle", "n")
+            .unwrap_or_else(|| panic!("no snippet cell at {w}x{h}:\n{text}"));
+        let cell = &buffer[(nx, ny)];
+        assert!(
+            cell.modifier.contains(Modifier::UNDERLINED),
+            "match not underlined at {w}x{h}"
+        );
+        assert!(
+            cell.modifier.contains(Modifier::BOLD),
+            "match not bold at {w}x{h}"
+        );
+        assert_eq!(cell.fg, Color::Red, "match not red at {w}x{h}");
+    }
+    // At 40 columns the row falls back to two lines.
+    let text = render_text(&app, 40, 12);
+    let lines: Vec<&str> = text.lines().collect();
+    let pos_idx = lines.iter().position(|l| l.contains("17:5")).unwrap();
+    assert!(lines[pos_idx + 1].contains("needle"), "{text}");
+}
+
+#[test]
+fn status_bar_leads_with_transient_state_and_truncates_flags() {
+    let mut app = app_with_results(vec![long_match_event()]);
+    app.filters.target = Target::FileName;
+    app.filters.ignore_case = true;
+    app.filters.regex = true;
+    app.filters.ext = ["php", "ts", "js", "jsx", "tsx", "vue", "go", "rs"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    app.filters.hidden = true;
+    app.filters.no_ignore = true;
+    app.filters.follow = true;
+    app.filters.global = true;
+    app.warnings.push("cannot read secret.txt".to_string());
+    app.status = StatusState::Searching;
+    let text = render_text(&app, 80, 24);
+    let status = text.lines().last().unwrap();
+    assert!(status.contains("1 result "), "{status}");
+    assert!(status.contains("1 warning (F2)"), "{status}");
+    assert!(status.contains("[searching…]"), "{status}");
+    assert!(status.contains("flags:"), "{status}");
+    assert!(
+        status.contains('…'),
+        "flags not middle-ellipsized: {status}"
+    );
+    assert!(status.contains("global"), "{status}");
+    assert!(status.contains("F1 help"), "{status}");
+    assert!(!status.contains("ext=php"), "flags not truncated: {status}");
+    assert!(status.chars().count() <= 80, "{status}");
+    // Some flag tokens survive on both sides of the ellipsis.
+    let flag_pos = status.find("flags:").unwrap();
+    assert!(status[flag_pos..].contains("ci"), "{status}");
+
+    // A transient error with results present: full error in the banner, the
+    // status bar keeps the last summary's strategy and elapsed time.
+    let seq = app.seq;
+    app.update(AppEvent::SearchUpdate(Update::Done {
+        seq,
+        summary: summary(1, ExecMode::Scan, 2),
+    }));
+    app.set_error("failed to launch editor: vim not found\nsecond line of error");
+    let text = render_text(&app, 80, 24);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[1].contains("error: failed to launch editor"),
+        "{text}"
+    );
+    assert!(lines[2].contains("second line of error"), "{text}");
+    let status = lines.last().unwrap();
+    assert!(status.contains("error:"), "{status}");
+    assert!(status.contains("1 warning (F2)"), "{status}");
+    assert!(status.contains("scan"), "strategy blanked: {status}");
+    assert!(status.contains("2.0 ms"), "elapsed blanked: {status}");
+    assert!(status.contains("F1 help"), "{status}");
+}
+
+#[test]
+fn multiline_errors_render_escaped_lines_in_body_and_banner() {
+    let mut app = App::new(base_options());
+    app.status = StatusState::Error(
+        "regex parse error:\n    abc(\n       ^\nerror: unclosed group\x1b[31m".to_string(),
+    );
+    let (text, buffer) = render_buffer(&app, 80, 24);
+    assert!(text.contains("Error: regex parse error:"), "{text}");
+    assert!(text.contains("abc("), "{text}");
+    assert!(text.contains('^'), "{text}");
+    assert!(text.contains("error: unclosed group\\x1B[31m"), "{text}");
+    assert!(!buffer_has_control(&buffer));
+    let status = text.lines().last().unwrap();
+    assert!(status.contains("error: regex parse error:"), "{status}");
+    assert!(!status.contains("unclosed group"), "{status}");
+
+    // With results present the error also appears as a banner above the body.
+    let mut app = app_with_results(vec![long_match_event()]);
+    let seq = app.seq;
+    app.update(AppEvent::SearchUpdate(Update::Done {
+        seq,
+        summary: summary(1, ExecMode::Scan, 2),
+    }));
+    app.set_error("editor failed\nsecond line");
+    let text = render_text(&app, 80, 24);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].contains("error: editor failed"), "{text}");
+    assert!(lines[2].contains("second line"), "{text}");
+    assert!(
+        text.contains("17:5"),
+        "results missing below banner:\n{text}"
+    );
+    let status = lines.last().unwrap();
+    assert!(status.contains("error: editor failed"), "{status}");
+    assert!(status.contains("scan"), "{status}");
+    assert!(status.contains("2.0 ms"), "{status}");
+}
+
+#[test]
+fn help_overlay_scrolls_and_keeps_f1_ctrl_c_reachable() {
+    let mut app = App::new(base_options());
+    app.show_help = true;
+    let text = render_text(&app, 40, 10);
+    assert!(text.contains("Help"), "{text}");
+    assert!(!text.contains("Ctrl+C"), "{text}");
+    assert!(text.contains("/21"), "position hint missing:\n{text}");
+    assert!(text.contains("Esc/F1"), "{text}");
+    for _ in 0..8 {
+        app.update(key(KeyCode::PageDown));
+    }
+    let (text, buffer) = render_buffer(&app, 40, 10);
+    assert!(
+        text.contains("Ctrl+C"),
+        "Ctrl+C unreachable at 40x10:\n{text}"
+    );
+    assert!(text.contains("quit"), "Ctrl+C action missing:\n{text}");
+    assert!(!buffer_has_control(&buffer));
+    for _ in 0..10 {
+        app.update(key(KeyCode::PageUp));
+    }
+    let text = render_text(&app, 40, 10);
+    assert!(text.contains("Enter"), "{text}");
+    assert!(text.contains("open file in editor"), "{text}");
+
+    let mut app = App::new(base_options());
+    app.show_help = true;
+    let text = render_text(&app, 60, 18);
+    assert!(!text.contains("Ctrl+C"), "{text}");
+    // Scrolling a page at a time reaches Ctrl+B and the last entry (Ctrl+C).
+    for _ in 0..2 {
+        app.update(key(KeyCode::PageDown));
+    }
+    let text = render_text(&app, 60, 18);
+    assert!(text.contains("Ctrl+B"), "{text}");
+    assert!(text.contains("previous/base scope"), "{text}");
+    for _ in 0..8 {
+        app.update(key(KeyCode::PageDown));
+    }
+    let text = render_text(&app, 60, 18);
+    assert!(
+        text.contains("Ctrl+C"),
+        "Ctrl+C unreachable at 60x18:\n{text}"
+    );
+    assert!(text.contains("quit"), "{text}");
+
+    let mut app = App::new(base_options());
+    app.show_help = true;
+    let text = render_text(&app, 100, 30);
+    assert!(text.contains("Ctrl+C"), "{text}");
+    assert!(text.contains("Ctrl+B"), "{text}");
+    assert!(text.contains("F2"), "{text}");
+    assert!(text.contains("Delete"), "{text}");
+    assert!(text.contains("Home/End"), "{text}");
+    assert!(text.contains("previous/base scope"), "{text}");
+    assert!(text.contains("warnings"), "{text}");
+    assert!(text.contains("≥80 cols"), "{text}");
+    assert!(text.contains("all shown"), "{text}");
+}
+
+#[test]
+fn header_windows_long_query_keeping_cursor_visible() {
+    let mut app = App::new(base_options());
+    let query = format!("START_{}_END", "x".repeat(80));
+    type_text(&mut app, &query);
+    let text = render_text(&app, 40, 12);
+    let header = text.lines().next().unwrap();
+    assert!(
+        header.contains('…'),
+        "clipped header needs ellipsis: {header:?}"
+    );
+    assert!(header.contains("_END"), "cursor tail hidden: {header:?}");
+    assert!(header.contains('█'), "cursor block missing: {header:?}");
+    assert!(
+        !header.contains("START_"),
+        "head should scroll out: {header:?}"
+    );
+    assert!(header.chars().count() <= 40, "{header:?}");
+
+    app.update(key(KeyCode::Home));
+    let text = render_text(&app, 40, 12);
+    let header = text.lines().next().unwrap();
+    assert!(
+        header.contains("START_"),
+        "head should be visible: {header:?}"
+    );
+    assert!(header.contains('█'), "{header:?}");
+    assert!(header.contains('…'), "{header:?}");
+
+    let mut app = App::new(base_options());
+    type_text(&mut app, &"日本語".repeat(30));
+    let text = render_text(&app, 30, 10);
+    let header = text.lines().next().unwrap();
+    assert!(header.contains('█'), "{header:?}");
+    assert!(header.contains('…'), "{header:?}");
+}
+
+#[test]
+fn scope_shown_in_status_and_ctrl_b_returns_to_base_scope() {
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    opts.paths = vec![PathBuf::from("src")];
+    let mut app = App::new(opts);
+    let cmds = tick(&mut app);
+    let (seq, _) = start_of(&cmds);
+    let text = render_text(&app, 120, 24);
+    assert!(text.contains("in: src (Ctrl+B back)"), "{text}");
+
+    app.update(AppEvent::SearchUpdate(Update::Batch {
+        seq,
+        events: vec![dir_event("modules/controllers")],
+    }));
+    let cmds = app.update(key(KeyCode::Enter));
+    let (_, opts) = start_of(&cmds);
+    assert_eq!(opts.paths, vec![PathBuf::from("/repo/modules/controllers")]);
+    let text = render_text(&app, 120, 24);
+    let status = text.lines().last().unwrap();
+    assert!(
+        status.contains("in: …/modules/controllers (Ctrl+B back)"),
+        "{status}"
+    );
+    assert_eq!(app.scope.history.len(), 1);
+
+    let cmds = app.update(ctrl('b'));
+    let (_, opts) = start_of(&cmds);
+    assert!(!opts.global);
+    assert_eq!(opts.paths, vec![PathBuf::from("src")]);
+    assert_eq!(app.scope.local_paths, vec![PathBuf::from("src")]);
+    assert!(app.scope.history.is_empty());
+
+    // Empty history: Ctrl+B restores the CLI base scope.
+    app.scope.local_paths = vec![PathBuf::from("/elsewhere")];
+    let cmds = app.update(ctrl('b'));
+    assert_eq!(start_of(&cmds).1.paths, vec![PathBuf::from("src")]);
+
+    // Ctrl+B also leaves global mode, restoring the local scope.
+    let cmds = app.update(ctrl('g'));
+    assert!(start_of(&cmds).1.global);
+    let cmds = app.update(ctrl('b'));
+    let (_, opts) = start_of(&cmds);
+    assert!(!opts.global);
+    assert_eq!(opts.paths, vec![PathBuf::from("src")]);
+
+    // Nothing left to pop and scope unchanged: no command.
+    let cmds = app.update(ctrl('b'));
+    assert!(cmds.is_empty(), "{cmds:?}");
+}
+
+#[test]
+fn warnings_overlay_lists_escaped_messages_and_scrolls() {
+    let mut app = app_with_results(vec![long_match_event()]);
+    app.warnings
+        .push("cannot read \x1b[31msecret.txt".to_string());
+    app.warnings.push("second warning".to_string());
+    for i in 0..18 {
+        app.warnings.push(format!("warning number {i}"));
+    }
+    let text = render_text(&app, 80, 24);
+    let status = text.lines().last().unwrap();
+    assert!(status.contains("20 warnings (F2)"), "{status}");
+
+    let cmds = app.update(key(KeyCode::F(2)));
+    assert!(cmds.is_empty());
+    assert!(app.show_warnings);
+    let (text, buffer) = render_buffer(&app, 80, 24);
+    assert!(text.contains("Warnings (20)"), "{text}");
+    assert!(text.contains("cannot read \\x1B[31msecret.txt"), "{text}");
+    assert!(!buffer_has_control(&buffer));
+    assert!(text.contains("Esc/F2"), "{text}");
+
+    for _ in 0..10 {
+        app.update(key(KeyCode::PageDown));
+    }
+    let text = render_text(&app, 80, 24);
+    assert!(text.contains("warning number 17"), "{text}");
+
+    app.update(key(KeyCode::Esc));
+    assert!(!app.show_warnings);
+    app.update(key(KeyCode::F(2)));
+    assert!(app.show_warnings);
+    app.update(key(KeyCode::F(2)));
+    assert!(!app.show_warnings);
+    // Keys are swallowed while the overlay is open.
+    app.update(key(KeyCode::F(2)));
+    let cmds = app.update(key(KeyCode::Char('x')));
+    assert!(cmds.is_empty());
+    assert_eq!(app.input.text, "needle");
+}
+
+#[test]
+fn selection_markers_attributes_and_no_color_mode() {
+    let mut app = app_with_results(vec![match_event(
+        "src/main.rs",
+        12,
+        4,
+        b"xx needle yy",
+        vec![(3, 9)],
+    )]);
+    app.preview_enabled = false;
+
+    let (text, buffer) = render_themed_buffer(&app, 60, 12, &ui::Theme::colored());
+    assert!(text.contains('▸'), "selection marker missing:\n{text}");
+    let (nx, ny) = cell_for(&buffer, "xx needle yy", "n").expect("match cell");
+    let cell = &buffer[(nx, ny)];
+    assert_eq!(cell.fg, Color::Red);
+    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    assert!(cell.modifier.contains(Modifier::REVERSED));
+    // Selection reverse-video padding extends to the pane's inner width.
+    assert!(
+        buffer[(58, ny)].modifier.contains(Modifier::REVERSED),
+        "selection does not span the pane width"
+    );
+
+    let (text, buffer) = render_themed_buffer(&app, 60, 12, &ui::Theme::plain());
+    assert!(text.contains('▸'), "marker must survive NO_COLOR:\n{text}");
+    let (nx, ny) = cell_for(&buffer, "xx needle yy", "n").expect("match cell");
+    let cell = &buffer[(nx, ny)];
+    assert_eq!(cell.fg, Color::Reset);
+    assert_eq!(cell.bg, Color::Reset);
+    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+    assert!(cell.modifier.contains(Modifier::BOLD));
+    assert!(cell.modifier.contains(Modifier::REVERSED));
+    let area = buffer.area;
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let c = &buffer[(x, y)];
+            assert_eq!(c.fg, Color::Reset, "fg color leaked at {x},{y}");
+            assert_eq!(c.bg, Color::Reset, "bg color leaked at {x},{y}");
+        }
+    }
+    assert_eq!(ui::Theme::from_no_color(true), ui::Theme::plain());
+    assert_eq!(ui::Theme::from_no_color(false), ui::Theme::colored());
+}
+
+#[test]
+fn preview_title_elides_path_and_highlight_windows_match() {
+    let abs = PathBuf::from(
+        "/Users/someone/workspace/very/long/project/path/src/components/controllers/TicketController.php",
+    );
+    let mut app = app_with_results(vec![match_event(
+        "src/main.rs",
+        1,
+        1,
+        b"needle",
+        vec![(0, 6)],
+    )]);
+    let long_line = format!("{}needle{}", "a".repeat(220), "b".repeat(220));
+    app.preview = PreviewState::File {
+        path: abs,
+        lines: vec!["fn main() {".to_string(), long_line, "}".to_string()],
+        highlight_line: Some(2),
+        ranges: vec![(220, 226)],
+        truncated: true,
+    };
+    let (text, buffer) = render_buffer(&app, 80, 24);
+    assert!(
+        text.contains("TicketController.php (3 lines, truncated)"),
+        "title suffix/basename missing:\n{text}"
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    let hi_idx = lines
+        .iter()
+        .position(|line| line.contains("needle") && line.contains("aaa") && line.contains('…'))
+        .unwrap_or_else(|| panic!("windowed highlight line missing:\n{text}"));
+    let hi_line = lines[hi_idx];
+    // The matched substring is visible in the preview pane (right side).
+    let preview_part = &hi_line[hi_line.find('│').unwrap_or(0)..];
+    let _ = preview_part;
+    assert!(hi_line.contains("needle"), "{hi_line:?}");
+    // The matched range is highlighted after remapping.
+    let row: String = (0..buffer.area.width)
+        .map(|cx| buffer[(cx, hi_idx as u16)].symbol())
+        .collect();
+    let pos = row.find("needle").expect("needle in windowed line");
+    let needle_x = row[..pos].chars().count() as u16;
+    let cell = &buffer[(needle_x, hi_idx as u16)];
+    assert_eq!(cell.fg, Color::Red);
+    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+}
+
+#[test]
+fn ext_prompt_hint_parsing_and_dirname_suppression() {
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    let mut app = App::new(opts);
+    let _ = tick(&mut app);
+    app.update(ctrl('e'));
+    type_text(&mut app, "php ts");
+    let text = render_text(&app, 100, 20);
+    let header = text.lines().next().unwrap();
+    assert!(header.contains("ext> php ts"), "{header}");
+    assert!(header.contains("⏎ apply"), "{header}");
+    assert!(header.contains("Esc cancel"), "{header}");
+    let cmds = app.update(key(KeyCode::Enter));
+    let (_, opts) = start_of(&cmds);
+    assert_eq!(opts.ext, vec!["php", "ts"]);
+    assert_eq!(parse_ext_list("php, .TS  js"), vec!["php", "ts", "js"]);
+
+    // DirName ignores ext, so the status bar must not advertise it.
+    let _ = app.update(ctrl('f'));
+    let cmds = app.update(ctrl('f'));
+    let (_, opts) = start_of(&cmds);
+    assert_eq!(opts.target, Target::DirName);
+    assert!(opts.ext.is_empty());
+    let text = render_text(&app, 120, 24);
+    let status = text.lines().last().unwrap();
+    assert!(status.contains("| dir |"), "{status}");
+    assert!(!status.contains("ext=php"), "{status}");
+
+    // Ext tokens are escaped like all other displayed text.
+    app.filters.target = Target::FileName;
+    app.filters.ext = vec!["php\x1b[31m".to_string()];
+    let (text, buffer) = render_buffer(&app, 120, 24);
+    assert!(!buffer_has_control(&buffer));
+    assert!(text.contains("ext=php\\x1B[31m"), "{text}");
+}
+
+#[test]
+fn tab_below_80_cols_flashes_notice_and_skips_preview_fetch() {
+    let events = vec![
+        match_event("a.rs", 1, 1, b"needle", vec![(0, 6)]),
+        match_event("b.rs", 2, 1, b"needle", vec![(0, 6)]),
+    ];
+    let mut app = app_with_results(events);
+    app.set_viewport(60, 20);
+    let cmds = app.update(key(KeyCode::Tab));
+    assert!(cmds.is_empty());
+    assert!(app.preview_enabled, "Tab below 80 cols must not toggle");
+    assert_eq!(
+        app.notice.as_deref(),
+        Some("preview needs ≥80 cols (widen the terminal)")
+    );
+    let text = render_text(&app, 60, 20);
+    assert!(text.contains("preview needs ≥80 cols"), "{text}");
+
+    assert!(app.update(key(KeyCode::Down)).is_empty());
+    assert!(app.notice.is_none(), "next key clears the transient notice");
+    let cmds = ticks(&mut app, 4);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Command::LoadPreview { .. })),
+        "preview must not load while hidden: {cmds:?}"
+    );
+
+    // Widening again allows Tab to toggle and schedule previews.
+    app.set_viewport(120, 30);
+    let _ = ticks(&mut app, 4);
+    app.update(key(KeyCode::Tab));
+    assert!(!app.preview_enabled);
+    app.update(key(KeyCode::Tab));
+    assert!(app.preview_enabled);
+    let cmds = ticks(&mut app, 4);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, Command::LoadPreview { .. })),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn seeded_cli_options_are_visible_in_status_bar() {
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    opts.include_sensitive = true;
+    opts.context = 3;
+    opts.limit = 250;
+    opts.threads = 4;
+    opts.max_file_size = 8 * 1024 * 1024;
+    let mut app = App::new(opts);
+    let cmds = tick(&mut app);
+    let (seq, opts) = start_of(&cmds);
+    assert!(opts.include_sensitive);
+    app.update(AppEvent::SearchUpdate(Update::Batch {
+        seq,
+        events: vec![long_match_event()],
+    }));
+    let text = render_text(&app, 120, 24);
+    let status = text.lines().last().unwrap();
+    assert!(status.contains("!include-sensitive"), "{status}");
+    assert!(status.contains("ctx=3"), "{status}");
+    assert!(status.contains("limit=250"), "{status}");
+    assert!(status.contains("threads=4"), "{status}");
+    assert!(status.contains("max-size=8M"), "{status}");
+    assert!(status.contains("F1 help"), "{status}");
+}
+
+#[test]
+fn idle_ready_debounce_searching_and_no_results_hints() {
+    let app = App::new(base_options());
+    let text = render_text(&app, 80, 24);
+    let status = text.lines().last().unwrap();
+    assert!(
+        status.contains("0 results | ready | content | flags: none | F1 help"),
+        "{status}"
+    );
+    assert!(!status.contains("- | -"), "{status}");
+
+    let mut app = App::new(base_options());
+    type_text(&mut app, "abc");
+    assert!(
+        matches!(app.status, StatusState::Searching),
+        "searching state should start with the debounce"
+    );
+    let text = render_text(&app, 80, 24);
+    assert!(text.contains("[searching…]"), "{text}");
+
+    let mut app = app_with_results(vec![]);
+    app.preview_enabled = false;
+    app.status = StatusState::Done(summary(0, ExecMode::Scan, 1));
+    let text = render_text(&app, 80, 24);
+    assert!(text.contains("No results"), "{text}");
+    assert!(text.contains("Ctrl+W reset"), "{text}");
+    assert!(text.contains("Ctrl+G global"), "{text}");
+    assert!(text.contains("F1 help"), "{text}");
+}
+
+#[test]
+fn cycling_to_fuzzy_uses_cli_default_limit() {
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    opts.limit = 0;
+    let mut app = App::new(opts);
+    let _ = tick(&mut app);
+    let _ = app.update(ctrl('f'));
+    let _ = app.update(ctrl('f'));
+    let cmds = app.update(ctrl('f'));
+    let (_, opts) = start_of(&cmds);
+    assert_eq!(opts.target, Target::FuzzyPath);
+    assert_eq!(opts.limit, seek::config::FUZZY_DEFAULT_LIMIT);
+    assert_eq!(opts.limit, 100);
+    let cmds = app.update(ctrl('f'));
+    let (_, opts) = start_of(&cmds);
+    assert_eq!(opts.target, Target::Content);
+    assert_eq!(opts.limit, TUI_RESULT_CAP);
+
+    // An explicit limit is kept; raising it is capped by the TUI cap.
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    opts.limit = 250;
+    let mut app = App::new(opts);
+    let _ = tick(&mut app);
+    let _ = app.update(ctrl('f'));
+    let _ = app.update(ctrl('f'));
+    let cmds = app.update(ctrl('f'));
+    assert_eq!(start_of(&cmds).1.limit, 250);
+
+    let mut opts = base_options();
+    opts.query = "needle".to_string();
+    opts.limit = TUI_RESULT_CAP + 500;
+    let mut app = App::new(opts);
+    let _ = tick(&mut app);
+    let _ = app.update(ctrl('f'));
+    let _ = app.update(ctrl('f'));
+    let cmds = app.update(ctrl('f'));
+    assert_eq!(start_of(&cmds).1.limit, TUI_RESULT_CAP);
+}
+
+#[test]
+fn tiny_terminals_render_without_panicking() {
+    let mut app = app_with_results(vec![
+        long_match_event(),
+        file_event("a/b/c.rs"),
+        dir_event("d/e"),
+        fuzzy_event("x/y.rs", vec![0], false),
+    ]);
+    app.warnings.push("warn".to_string());
+    for (w, h) in [(0u16, 0u16), (1, 1), (4, 2), (10, 3), (20, 6), (40, 10)] {
+        let _ = render_text(&app, w, h);
+        app.show_help = true;
+        let _ = render_text(&app, w, h);
+        app.show_help = false;
+        app.show_warnings = true;
+        let _ = render_text(&app, w, h);
+        app.show_warnings = false;
+        app.set_error("boom\nline2");
+        let _ = render_text(&app, w, h);
+    }
+    let mut app = app_with_results(vec![long_match_event()]);
+    app.preview = PreviewState::File {
+        path: PathBuf::from("/x/y"),
+        lines: vec!["hello".to_string()],
+        highlight_line: Some(1),
+        ranges: Vec::new(),
+        truncated: true,
+    };
+    for w in 80..=84 {
+        let _ = render_text(&app, w, 6);
+    }
 }
