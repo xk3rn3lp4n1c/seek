@@ -2,7 +2,7 @@
 name = "seek"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 description = "Local developer search tool: fresh direct scans, a persistent index, background daemon and interactive TUI"
 repository = "https://github.com/xk3rn3lp4n1c/seek"

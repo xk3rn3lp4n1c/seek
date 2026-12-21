@@ -218,7 +218,8 @@ other machines, corpora or queries — re-run `scripts/bench.sh` to measure your
   `--follow` queries filter symlinked ancestors; management output, daemon logs and
   fatal errors are escaped; JSON fuzzy `positions` index into the emitted escaped
   path; watcher channel bounded at 4096 with a 100,000-entry debouncer cap; MSRV
-  declared as `rust-version = "1.89"`.
+  declared as `rust-version = "1.91"` (required by the locked dependency graph:
+  `notify` 9.0.1 / `notify-types` 2.3.1 declare `rustc >= 1.91`).
 
 ## Installation
 
@@ -246,12 +247,33 @@ The archive contains the `seek` binary, `README.md`, `CHANGELOG.md`,
 `RELEASE_NOTES.md`, the license files (`LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`),
 and the documentation under `docs/`.
 
+### Container image (Docker / GHCR)
+
+Published to GitHub Packages: [`ghcr.io/xk3rn3lp4n1c/seek`](https://github.com/xk3rn3lp4n1c/seek/packages)
+— `linux/amd64` and `linux/arm64`, tags `0.1.0`, `0.1` and `latest`.
+
+```bash
+docker pull ghcr.io/xk3rn3lp4n1c/seek:0.1.0        # also :0.1 and :latest
+docker run --rm -v "$PWD:/work:ro" ghcr.io/xk3rn3lp4n1c/seek:0.1.0 "needle" .
+```
+
+The image runs as the non-root user `seek` (uid 10001, `HOME=/home/seek`, working
+directory `/work`); arguments after the image name go straight to `seek`, and
+`--entrypoint sh` gives a shell. Index and daemon data live in
+`/home/seek/.local/share/seek` (override with `SEEK_DATA_DIR`), so mount a volume
+there to keep them. The daemon is a Unix-socket background process and needs a
+long-lived container with a persisted data volume, not a `docker run --rm`
+one-off; one-off searches, `index add` and `--interactive` work without it. The
+image is built from `Dockerfile` by the `Package (GHCR)` workflow on `v*` tag
+pushes and manual dispatch.
+
 ### Build from source (all platforms)
 
-Requirements: **Rust 1.89 or newer** (edition 2024; developed and verified with
-Rust 1.96.1) and a C linker (Xcode command-line tools on macOS, `build-essential`
-or equivalent on Linux). No configuration file, database or system service is
-required.
+Requirements: **Rust 1.91 or newer** (edition 2024; required by the locked
+dependency graph — `notify` 9.0.1 / `notify-types` 2.3.1 declare `rustc >= 1.91`
+— and developed and verified with Rust 1.96.1) and a C linker (Xcode
+command-line tools on macOS, `build-essential` or equivalent on Linux). No
+configuration file, database or system service is required.
 
 ```bash
 cargo build --release --locked
@@ -270,6 +292,8 @@ extracted `seek-0.1.0/` directory, or install from a checkout with
 ### Platform notes
 
 - **Prebuilt binary:** macOS arm64 (Apple Silicon) only for 0.1.0.
+- **Container image:** `linux/amd64` and `linux/arm64` on GHCR
+  (`ghcr.io/xk3rn3lp4n1c/seek:0.1.0`).
 - **Linux and Windows:** build from source with Cargo; CI builds and tests on
   macOS, Ubuntu and Windows.
 - **Daemon:** Unix only in 0.1.0. On Windows, `daemon start|status|stop|run` return
@@ -284,8 +308,9 @@ extracted `seek-0.1.0/` directory, or install from a checkout with
 
 ## Known limitations
 
-- **macOS-first prebuilt:** 0.1.0 ships a prebuilt binary only for
-  `aarch64-apple-darwin`. Linux and Windows users must build from source.
+- **macOS-first prebuilt:** 0.1.0 ships a prebuilt native binary only for
+  `aarch64-apple-darwin`. Linux `amd64`/`arm64` users can use the GHCR container
+  image; other platforms build from source.
 - **Daemon is `cfg(unix)` only:** file watching and background incremental updates
   are unavailable on Windows in 0.1.0.
 - **Strict `indexed` is a snapshot:** `--mode indexed` does not reconcile the

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Container image on GitHub Container Registry (GHCR).**
+  `ghcr.io/xk3rn3lp4n1c/seek`, published for `linux/amd64` and `linux/arm64`
+  with tags `0.1.0`, `0.1` and `latest` by the `Package (GHCR)` workflow
+  (`.github/workflows/packages.yml`) on `v*` tag pushes and manual
+  `workflow_dispatch` (`version`, `push_latest`). Built from the multi-stage
+  `Dockerfile` (`rust:1.91-slim-bookworm` builder → `debian:bookworm-slim`
+  runtime; non-root user `seek`, uid 10001). Package page:
+  <https://github.com/xk3rn3lp4n1c/seek/packages>.
+
+### Changed
+
+- **MSRV corrected to Rust 1.91.** `Cargo.toml` now declares
+  `rust-version = "1.91"` (was `1.89`): the locked dependency graph requires
+  it — `notify` 9.0.1 / `notify-types` 2.3.1 declare `rustc >= 1.91`, so a
+  1.89 toolchain fails `cargo check --locked`. The writer locks'
+  `File::try_lock` still needs only 1.89.
+
 ## [0.1.0] - 2026-12-21
 
 Initial release. Version 0.1.0 is the first cut of Seek and is not yet a long-term-stable
@@ -105,8 +124,9 @@ misread).
   symlinked ancestors; management command output, daemon log tails and fatal error
   messages are escaped; JSON fuzzy `positions` index into the emitted escaped
   `path`; the watcher channel is bounded (4096) and the debouncer caps pending sets
-  at 100,000 entries (escalating to a root rescan); MSRV is now declared as
-  `rust-version = "1.89"`.
+  at 100,000 entries (escalating to a root rescan); MSRV declared as
+  `rust-version = "1.91"` (the locked dependency graph requires it:
+  `notify` 9.0.1 / `notify-types` 2.3.1 declare `rustc >= 1.91`).
 - **Module layout refactored into folder modules.** The 15 largest modules were
   split into focused folder modules (`cli/`, `policy/`, `scanner/`, `output/`,
   `search/` incl. `indexed/`, `storage/` incl. `files/`, `trigrams/`,

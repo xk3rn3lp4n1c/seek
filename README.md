@@ -42,12 +42,13 @@ app/Http/Controllers/TicketController.php:4:38:public function index() { return 
 - Interactive TUI (`--interactive`): live search, preview pane, filters, scrollable help and warnings overlays, editor integration.
 - Output: color (auto/always/never, `NO_COLOR`), NDJSON, stats block, escaped control and bidi characters, clean broken-pipe handling.
 - Reproducible benchmarks (see [docs/benchmarks.md](docs/benchmarks.md)).
+- Container image on GitHub Container Registry: `ghcr.io/xk3rn3lp4n1c/seek` for `linux/amd64` and `linux/arm64` (tags `0.1.0`, `0.1`, `latest`).
 
 ---
 
 ## Requirements and build
 
-- **Rust:** edition 2024, **Rust 1.89 or newer** (`rust-version = "1.89"`; the standard-library file-locking API used for index writer locks, `File::try_lock`, is stable since 1.89). Developed and released with Rust 1.96.1.
+- **Rust:** edition 2024, **Rust 1.91 or newer** (`rust-version = "1.91"`). The locked dependency graph requires it: `notify` 9.0.1 / `notify-types` 2.3.1 declare `rustc >= 1.91`, so older toolchains fail `cargo build --locked`. (The standard-library file-locking API used for index writer locks, `File::try_lock`, is stable since 1.89.) Developed and released with Rust 1.96.1.
 - **Platforms:** macOS (Apple Silicon) is the primary target. Linux and Windows build and are exercised by CI (`cargo build --all-targets`, `cargo test`, `cargo build --release` on `macos-latest`, `ubuntu-latest`, `windows-latest`). The daemon is Unix-only in 0.1.0; everything else works on Windows.
 - No configuration file, no database, no system service is required.
 
@@ -73,6 +74,32 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo bench -- --test      # criterion benches in test mode
 ```
+
+### Container image (Docker / GHCR)
+
+Published to GitHub Packages: [`ghcr.io/xk3rn3lp4n1c/seek`](https://github.com/xk3rn3lp4n1c/seek/packages) — `linux/amd64` and `linux/arm64`, tags `0.1.0`, `0.1` and `latest`. The image is built from the [`Dockerfile`](Dockerfile) by the `Package (GHCR)` workflow on `v*` tag pushes and manual dispatch.
+
+```bash
+docker pull ghcr.io/xk3rn3lp4n1c/seek:0.1.0        # also :0.1 and :latest
+
+# one-off search (read-only mount is enough)
+docker run --rm -v "$PWD:/work:ro" ghcr.io/xk3rn3lp4n1c/seek:0.1.0 "needle" .
+
+# regex / filename search
+docker run --rm -v "$PWD:/work:ro" ghcr.io/xk3rn3lp4n1c/seek:0.1.0 --regex "fn\s+main" .
+docker run --rm -v "$PWD:/work:ro" ghcr.io/xk3rn3lp4n1c/seek:0.1.0 --file Controller --ext php,ts
+
+# interactive TUI (writable mount + persistent data volume for index/daemon)
+docker run --rm -it -e TERM=xterm-256color \
+  -v "$PWD:/work" \
+  -v seek-data:/home/seek/.local/share/seek \
+  ghcr.io/xk3rn3lp4n1c/seek:0.1.0 --interactive
+```
+
+- The image runs as the non-root user `seek` (uid/gid `10001`, `HOME=/home/seek`, working directory `/work`). Arguments after the image name go straight to `seek`; use `--entrypoint sh` for a shell.
+- Index and daemon data live in `/home/seek/.local/share/seek` (the Linux data directory; `SEEK_DATA_DIR` overrides it). Mount a volume there to keep them between containers.
+- The daemon is a Unix-socket background process, so inside Docker it needs a long-lived container plus a persisted data volume rather than a one-off `docker run --rm`. One-off searches, `index add` and `--interactive` work without the daemon.
+- Package versions and downloads: [github.com/xk3rn3lp4n1c/seek/packages](https://github.com/xk3rn3lp4n1c/seek/packages).
 
 ---
 
@@ -340,7 +367,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 | [docs/security.md](docs/security.md) | Privacy model, what the index stores, permissions, exact sensitive/default-skip lists, escaping, IPC, residual risks |
 | [docs/architecture.md](docs/architecture.md) | Engineering record: contracts, module map, design decisions and implementation notes for 0.1.0 |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark method, dataset, measured numbers and comparisons |
-| [docs/releasing.md](docs/releasing.md) | Release checklist: pre-flight checks, version bump locations, packaging, tagging, post-release checks and rollback |
+| [docs/releasing.md](docs/releasing.md) | Release checklist: pre-flight checks, version bump locations, packaging, container image (GHCR), tagging, post-release checks and rollback |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
 
 ---
@@ -350,7 +377,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 ```text
 seek/
 ├── Cargo.toml, Cargo.lock
-├── README.md, CHANGELOG.md, LICENSE, LICENSE-MIT, LICENSE-APACHE
+├── README.md, CHANGELOG.md, RELEASE_NOTES.md, LICENSE, LICENSE-MIT, LICENSE-APACHE
+├── Dockerfile, .dockerignore # multi-stage container image (rust:1.91 builder → debian:bookworm-slim runtime)
 ├── assets/logo.png          # project logo (README banner)
 ├── src/
 │   ├── main.rs, lib.rs       # entry point: Cli::parse() → seek::run(cli) → exit code
@@ -371,7 +399,7 @@ seek/
 ├── examples/gen_corpus.rs    # benchmark corpus generator
 ├── scripts/bench.sh          # reproducible benchmark script
 ├── docs/                     # documentation (see table above)
-└── .github/workflows/ci.yml  # fmt, clippy, tests on macOS/Linux/Windows, bench smoke
+└── .github/workflows/       # ci.yml (fmt, clippy, tests on macOS/Linux/Windows, bench smoke), packages.yml (GHCR container image)
 ```
 
 The crate is both a library (`seek`) and a binary (`seek`): CLI parsing lives in `src/cli/` and the engine in `src/search/`, so search behaviour is testable without spawning a process. Large modules are folder modules with a small `mod.rs` facade re-exporting the public API; function and type names are unchanged.

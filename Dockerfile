@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # --- build stage -----------------------------------------------------------
-# Cargo.toml declares rust-version = "1.89", but the locked dependency graph
-# requires newer: notify 9.0.1 / notify-types 2.3.1 declare rustc >= 1.91, so
-# a 1.89 builder fails `cargo build --locked`. 1.91 is the effective MSRV and
-# was verified with `cargo +1.91 check --locked --target x86_64-unknown-linux-gnu`.
+# Cargo.toml declares rust-version = "1.91": the locked dependency graph
+# needs it — notify 9.0.1 / notify-types 2.3.1 declare rustc >= 1.91, so
+# older builders (for example 1.89) fail `cargo build --locked`. Verified with
+# `cargo +1.91 check --locked --target x86_64-unknown-linux-gnu --bin seek`.
 FROM rust:1.91-slim-bookworm AS builder
 
 WORKDIR /src
